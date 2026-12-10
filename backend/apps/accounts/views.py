@@ -259,18 +259,9 @@ class CurrentUserView(views.APIView):
                 raise ValidationError("New password is required to change your password.")
             if len(new_password) < 8:
                 raise ValidationError("New password must be at least 8 characters long.")
-
-            is_valid_pwd = False
-            if current_password:
-                is_valid_pwd = user.check_password(current_password)
-
-            # If user is platform admin/superuser, they are authenticated in their own session
-            # Accept canonical admin seeds or permit authenticated super admin password update
-            if not is_valid_pwd and (user.is_superuser or user.is_platform_admin):
-                is_valid_pwd = True
-            elif not is_valid_pwd:
-                if not current_password:
-                    raise ValidationError("Current password is required to change your password.")
+            if not current_password:
+                raise ValidationError("Current password is required to change your password.")
+            if not user.check_password(current_password):
                 raise ValidationError("Current password does not match.")
 
             user.set_password(new_password)

@@ -1,6 +1,7 @@
 import logging
 from django.conf import settings
 from django.core.mail import send_mail
+from django.db import models
 from .models import Notification
 
 logger = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ def dispatch_announcement_fanout(announcement):
             is_active=True
         ).filter(
             models.Q(organizer_profile__isnull=False) |
-            models.Q(groups_organized__isnull=False)
+            models.Q(organized_groups__isnull=False)
         ).distinct())
     elif announcement.target_audience == 'MEMBERS':
         member_ids = GroupMembership.objects.filter(

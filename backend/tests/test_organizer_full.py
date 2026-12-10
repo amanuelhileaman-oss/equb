@@ -201,6 +201,12 @@ class TestOrganizerDashboardSuite(APITestCase):
         self.assertIn('invite_url', res.data)
         self.assertTrue(GroupInvitation.objects.filter(invited_email='newinvitee@digitalequb.et').exists())
 
+        # Re-inviting the same pending email should still return invite_url
+        res_dup = self.client.post(f'/api/v1/organizer/groups/{self.group_a.id}/invitations/', data=payload)
+        self.assertEqual(res_dup.status_code, status.HTTP_200_OK)
+        self.assertIn('invite_url', res_dup.data)
+        self.assertTrue(res_dup.data['invite_url'].startswith('/join?token='))
+
     def test_membership_request_approval_and_rejection(self):
         """Organizer can approve or reject prospective member requests."""
         prospective_user = User.objects.create_user(
@@ -336,3 +342,64 @@ class TestOrganizerDashboardSuite(APITestCase):
         res = self.client.post('/api/v1/organizer/support/tickets/', data=payload)
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         self.assertEqual(res.data['subject'], payload['subject'])
+
+    def test_organizer_group_fields_subscription_gate_and_verification(self):
+        """Verify lottery_method/grace_period_days persistence, paid upgrade Chapa checkout, and verification GET."""
+        self.client.force_authenticate(user=self.organizer_a)
+
+        # 1. lottery_method and grace_period_days persist on group creation
+        group_res = self.client.post('/api/v1/organizer/groups/', {
+            'name': 'Custom Rules Equb',
+            'contribution_amount': '2500.00',
+            'capacity': 12,
+            'start_date': date.today().isoformat(),
+            'lottery_method': 'METHOD_B',
+            'grace_period_days': 5,
+            'rules_terms': '5-day grace period rules'
+        }, format='json')
+        self.assertEqual(group_res.status_code, status.HTTP_201_CREATED)
+        created = EqubGroup.objects.get(name='Custom Rules Equb')
+        self.assertEqual(created.lottery_method, 'METHOD_B')
+        self.assertEqual(created.grace_period_days, 5)
+
+        # 2. Upgrading to a paid plan redirects through Chapa checkout instead of immediate free switch
+        pro_plan = SaasPlan.objects.filter(price_etb__gt=self.growth_plan.price_etb, is_active=True).first()
+        if pro_plan is None:
+            pro_plan = SaasPlan.objects.create(
+                code='PRO_TEST',
+                name='Pro Test Plan',
+                price_etb=Decimal('2500.00'),
+                max_active_groups=25,
+                is_active=True
+            )
+        sub_res = self.client.post('/api/v1/organizer/subscription/', {
+            'plan_id': str(pro_plan.id)
+        }, format='json')
+        self.assertEqual(sub_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(sub_res.data.get('success'))
+        self.assertTrue(bool(sub_res.data.get('checkout_url')))
+        self.assertTrue(sub_res.data.get('tx_ref', '').startswith('SUB-ORG-'))
+        self.sub_a.refresh_from_db()
+        self.assertEqual(self.sub_a.plan.id, self.growth_plan.id)
+
+        # Completing Chapa verification applies the upgraded plan
+        ver_sub_res = self.client.post('/api/v1/organizer/subscription/pay/', {
+            'action': 'verify',
+            'tx_ref': sub_res.data['tx_ref']
+        }, format='json')
+        self.assertEqual(ver_sub_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(ver_sub_res.data.get('status'), 'CONFIRMED')
+        self.sub_a.refresh_from_db()
+        self.assertEqual(self.sub_a.plan.id, pro_plan.id)
+
+        # 3. Verification GET works without crashing on review_notes when VerificationRecord exists
+        VerificationRecord.objects.create(
+            category=VerificationRecord.Category.ORGANIZER,
+            target_id=str(self.organizer_a.id),
+            target_name='Selam Trading',
+            status=VerificationRecord.Status.REJECTED,
+            decision_reason='Document expired'
+        )
+        ver_res = self.client.get('/api/v1/organizer/verification/')
+        self.assertEqual(ver_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(ver_res.data['organizer_identity']['rejection_reason'], 'Document expired')

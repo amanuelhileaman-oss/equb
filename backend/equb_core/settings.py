@@ -118,14 +118,23 @@ if DATABASE_URL:
         }
     }
 else:
+    _db_host = os.environ.get('DB_HOST', '/home/amanuel/Equb/.postgres_sockets')
+    _db_options = {}
+
+    # Require encrypted SSL connections for remote PostgreSQL databases.
+    # Localhost and Unix socket connections do not need SSL.
+    if _db_host not in ('localhost', '127.0.0.1') and not _db_host.startswith('/'):
+        _db_options['sslmode'] = os.environ.get('DB_SSLMODE', 'require')
+
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
             'NAME': os.environ.get('DB_NAME', 'digital_equb_db'),
             'USER': os.environ.get('DB_USER', 'equb_admin'),
             'PASSWORD': os.environ.get('DB_PASSWORD', ''),
-            'HOST': os.environ.get('DB_HOST', '/home/amanuel/Equb/.postgres_sockets'),
+            'HOST': _db_host,
             'PORT': os.environ.get('DB_PORT', '5433'),
+            'OPTIONS': _db_options,
         }
     }
 

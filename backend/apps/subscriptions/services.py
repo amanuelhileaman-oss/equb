@@ -132,11 +132,9 @@ def initiate_chapa_subscription_payment(organizer, plan_id=None) -> dict:
                 started_at=timezone.now(),
                 expires_at=timezone.now() + timedelta(days=30)
             )
-        else:
-            sub.plan = plan
-            sub.status = OrganizerSubscription.SubscriptionStatus.PENDING_PAYMENT
-            sub.save(update_fields=['plan', 'status'])
+        # Note: Do not overwrite an existing subscription's plan or status before Chapa verification.
 
+        pending_pm = f"CHAPA:{plan.id}"
         existing_invoice = SubscriptionInvoice.objects.filter(
             subscription=sub,
             status__in=[SubscriptionInvoice.InvoiceStatus.UNPAID, SubscriptionInvoice.InvoiceStatus.PENDING]
@@ -145,7 +143,7 @@ def initiate_chapa_subscription_payment(organizer, plan_id=None) -> dict:
         if existing_invoice:
             invoice = existing_invoice
             invoice.amount_etb = plan.price_etb
-            invoice.payment_method = 'CHAPA'
+            invoice.payment_method = pending_pm
             invoice.payment_reference = tx_ref
             invoice.status = SubscriptionInvoice.InvoiceStatus.PENDING
             invoice.save(update_fields=['amount_etb', 'payment_method', 'payment_reference', 'status'])
@@ -156,7 +154,7 @@ def initiate_chapa_subscription_payment(organizer, plan_id=None) -> dict:
                 amount_etb=plan.price_etb,
                 due_date=timezone.now().date(),
                 status=SubscriptionInvoice.InvoiceStatus.PENDING,
-                payment_method='CHAPA',
+                payment_method=pending_pm,
                 payment_reference=tx_ref
             )
 
@@ -259,16 +257,25 @@ def verify_chapa_subscription_payment(tx_ref: str, organizer=None) -> dict:
 
     receipt_num = f"RCP-SUB-{uuid.uuid4().hex[:8].upper()}"
 
+    target_plan = sub.plan
+    if invoice.payment_method and invoice.payment_method.startswith('CHAPA:'):
+        pending_plan_id = invoice.payment_method.split(':', 1)[1]
+        matched_plan = SaasPlan.objects.filter(id=pending_plan_id).first()
+        if matched_plan:
+            target_plan = matched_plan
+
     with transaction.atomic():
         invoice.status = SubscriptionInvoice.InvoiceStatus.PAID
+        invoice.payment_method = 'CHAPA'
         invoice.paid_at = timezone.now()
         invoice.receipt_number = receipt_num
-        invoice.save(update_fields=['status', 'paid_at', 'receipt_number'])
+        invoice.save(update_fields=['status', 'payment_method', 'paid_at', 'receipt_number'])
 
+        sub.plan = target_plan
         sub.status = OrganizerSubscription.SubscriptionStatus.ACTIVE
         sub.started_at = timezone.now()
         sub.expires_at = timezone.now() + timedelta(days=30)
-        sub.save(update_fields=['status', 'started_at', 'expires_at'])
+        sub.save(update_fields=['plan', 'status', 'started_at', 'expires_at'])
 
         # Settle any other pending or unpaid invoices on this subscription
         SubscriptionInvoice.objects.filter(
@@ -287,8 +294,8 @@ def verify_chapa_subscription_payment(tx_ref: str, organizer=None) -> dict:
             # Confirmed rent payment unblocks and approves organizer access
             if prof.verification_status != OrganizerProfile.VerificationStatus.APPROVED:
                 prof.verification_status = OrganizerProfile.VerificationStatus.APPROVED
-            if not prof.assigned_plan and sub.plan:
-                prof.assigned_plan = sub.plan
+            if target_plan:
+                prof.assigned_plan = target_plan
             prof.save(update_fields=['payment_status', 'subscription_amount', 'verification_status', 'assigned_plan'])
 
         log_audit_event(

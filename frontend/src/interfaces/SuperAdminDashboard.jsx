@@ -522,6 +522,17 @@ export function SuperAdminDashboard() {
     }
   };
 
+  const handleProviderSwitchEnv = async (provider) => {
+    const nextEnv = provider.environment === 'PRODUCTION' ? 'SANDBOX' : 'PRODUCTION';
+    try {
+      const res = await api.adminPaymentProviderAction(provider.id, 'SWITCH_ENV', { environment: nextEnv });
+      setSuccessMessage(res.message || `Environment switched to ${nextEnv}.`);
+      loadActiveTabData('providers');
+    } catch (err) {
+      alert(err.data?.warning || err.message || 'Could not switch environment.');
+    }
+  };
+
   // Create SaaS Plan
   const handleCreatePlanSubmit = async (e) => {
     e.preventDefault();
@@ -676,6 +687,11 @@ export function SuperAdminDashboard() {
     setProfileError('');
 
     if (changePasswordOpen) {
+      if (!profileForm.current_password) {
+        setProfileError('Current password is required to change your password.');
+        setProfileLoading(false);
+        return;
+      }
       if (!profileForm.new_password || profileForm.new_password.length < 8) {
         setProfileError('New password must be at least 8 characters long.');
         setProfileLoading(false);
@@ -1727,22 +1743,60 @@ export function SuperAdminDashboard() {
                             >
                               <Eye size={13} /> {t('viewDetails') || 'View'}
                             </button>
-                            {org.verification_status !== 'VERIFIED' && (
+                            {org.verification_status !== 'APPROVED' && org.verification_status !== 'VERIFIED' && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem', color: '#16a34a' }}
+                                  onClick={() => setActionModal({
+                                    isOpen: true,
+                                    title: `Approve Organizer Verification: ${org.full_name}`,
+                                    targetType: 'ORGANIZER',
+                                    targetId: org.id,
+                                    targetName: org.full_name,
+                                    action: 'APPROVE_VERIFICATION',
+                                    reason: ''
+                                  })}
+                                >
+                                  Approve
+                                </button>
+                                {org.verification_status !== 'REJECTED' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem', color: '#b91c1c' }}
+                                    onClick={() => setActionModal({
+                                      isOpen: true,
+                                      title: `Reject Organizer Verification: ${org.full_name}`,
+                                      targetType: 'ORGANIZER',
+                                      targetId: org.id,
+                                      targetName: org.full_name,
+                                      action: 'REJECT_VERIFICATION',
+                                      reason: ''
+                                    })}
+                                  >
+                                    Reject
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {(org.payment_status === 'PAYMENT_REQUIRED' || org.payment_status === 'PAYMENT_PENDING') && (
                               <button
                                 type="button"
                                 className="btn btn-secondary"
-                                style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem', color: '#16a34a' }}
+                                style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem', color: '#2563eb' }}
                                 onClick={() => setActionModal({
                                   isOpen: true,
-                                  title: `Approve Organizer Verification: ${org.full_name}`,
+                                  title: `Confirm Subscription Payment: ${org.full_name}`,
                                   targetType: 'ORGANIZER',
                                   targetId: org.id,
                                   targetName: org.full_name,
-                                  action: 'APPROVE_VERIFICATION',
+                                  action: 'CONFIRM_SUBSCRIPTION_PAYMENT',
                                   reason: ''
                                 })}
                               >
-                                Approve
+                                Confirm Payment
                               </button>
                             )}
                             {org.account_status === 'ACTIVE' ? (
@@ -1786,7 +1840,7 @@ export function SuperAdminDashboard() {
                     ))}
                     {filteredOrganizers.length === 0 && (
                       <tr>
-                        <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
+                        <td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
                           No organizers match the search or filter criteria.
                         </td>
                       </tr>
@@ -2093,6 +2147,24 @@ export function SuperAdminDashboard() {
                                 Reject
                               </button>
                             )}
+                            {rec.status === 'PENDING' && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ padding: '0.3rem 0.55rem', fontSize: '0.75rem', color: '#d97706' }}
+                                onClick={() => setActionModal({
+                                  isOpen: true,
+                                  title: `Request Info: ${rec.target_name}`,
+                                  targetType: 'VERIFICATION',
+                                  targetId: rec.id,
+                                  targetName: rec.target_name,
+                                  action: 'REQUEST_INFO',
+                                  reason: ''
+                                })}
+                              >
+                                Request Info
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -2279,6 +2351,30 @@ export function SuperAdminDashboard() {
               {/* Invoices List */}
               <h3 style={{ fontSize: '1.05rem', fontWeight: 700, marginBottom: '0.65rem' }}>Subscription Invoices</h3>
               <div className="admin-table-container">
+                <div className="admin-table-toolbar">
+                  <div className="admin-search-box" style={{ width: '280px' }}>
+                    <Search size={16} color="#94a3b8" />
+                    <input
+                      type="text"
+                      placeholder="Search invoice # or organizer..."
+                      value={invoiceSearch}
+                      onChange={(e) => setInvoiceSearch(e.target.value)}
+                    />
+                  </div>
+                  <div className="admin-table-filters">
+                    <select
+                      className="admin-select"
+                      value={invoiceStatusFilter}
+                      onChange={(e) => setInvoiceStatusFilter(e.target.value)}
+                    >
+                      <option value="">All Statuses</option>
+                      <option value="PAID">Paid</option>
+                      <option value="PENDING">Pending</option>
+                      <option value="UNPAID">Unpaid</option>
+                      <option value="FAILED">Failed</option>
+                    </select>
+                  </div>
+                </div>
                 <table className="admin-data-table">
                   <thead>
                     <tr>
@@ -2375,6 +2471,15 @@ export function SuperAdminDashboard() {
                         onClick={() => handleProviderToggle(p.id)}
                       >
                         {p.is_enabled ? 'Disable' : 'Enable'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '0.35rem 0.65rem', fontSize: '0.78rem' }}
+                        onClick={() => handleProviderSwitchEnv(p)}
+                        title="Switch between SANDBOX and PRODUCTION"
+                      >
+                        Switch to {p.environment === 'PRODUCTION' ? 'Sandbox' : 'Production'}
                       </button>
                     </div>
                   </div>
@@ -2805,23 +2910,59 @@ export function SuperAdminDashboard() {
                             >
                               <Eye size={13} /> Review
                             </button>
-                            {d.status !== 'RESOLVED' && (
+                            {d.status === 'OPEN' && (
                               <button
                                 type="button"
                                 className="btn btn-secondary"
-                                style={{ padding: '0.3rem 0.55rem', fontSize: '0.75rem', color: '#16a34a' }}
+                                style={{ padding: '0.3rem 0.55rem', fontSize: '0.75rem', color: '#d97706' }}
                                 onClick={() => setActionModal({
                                   isOpen: true,
-                                  title: `Resolve Dispute: ${d.title}`,
+                                  title: `Mark Under Review: ${d.title}`,
                                   targetType: 'DISPUTE',
                                   targetId: d.id,
                                   targetName: d.title,
-                                  action: 'RESOLVE',
+                                  action: 'UNDER_REVIEW',
                                   notes: ''
                                 })}
                               >
-                                Resolve
+                                Under Review
                               </button>
+                            )}
+                            {d.status !== 'RESOLVED' && d.status !== 'CLOSED' && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ padding: '0.3rem 0.55rem', fontSize: '0.75rem', color: '#16a34a' }}
+                                  onClick={() => setActionModal({
+                                    isOpen: true,
+                                    title: `Resolve Dispute: ${d.title}`,
+                                    targetType: 'DISPUTE',
+                                    targetId: d.id,
+                                    targetName: d.title,
+                                    action: 'RESOLVE',
+                                    notes: ''
+                                  })}
+                                >
+                                  Resolve
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ padding: '0.3rem 0.55rem', fontSize: '0.75rem', color: '#dc2626' }}
+                                  onClick={() => setActionModal({
+                                    isOpen: true,
+                                    title: `Reject Dispute: ${d.title}`,
+                                    targetType: 'DISPUTE',
+                                    targetId: d.id,
+                                    targetName: d.title,
+                                    action: 'REJECT',
+                                    notes: ''
+                                  })}
+                                >
+                                  Reject
+                                </button>
+                              </>
                             )}
                           </div>
                         </td>
@@ -2960,7 +3101,19 @@ export function SuperAdminDashboard() {
                   <h1 className="admin-title-h1">{t('navAnnouncements') || 'Notifications & Announcements'}</h1>
                   <p className="admin-subtitle">Broadcast bilingual announcements and maintenance alerts to users</p>
                 </div>
-                <button type="button" className="btn btn-primary" onClick={() => setCreateAnnouncementModal(true)}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    setCreateAnnouncementModal(true);
+                    if (organizers.length === 0) {
+                      api.getAdminOrganizers().then(setOrganizers).catch(() => {});
+                    }
+                    if (groups.length === 0) {
+                      api.getAdminGroups().then(setGroups).catch(() => {});
+                    }
+                  }}
+                >
                   <Plus size={15} /> New Announcement
                 </button>
               </div>
@@ -3026,7 +3179,7 @@ export function SuperAdminDashboard() {
                     ))}
                     {filteredAnnouncements.length === 0 && (
                       <tr>
-                        <td colSpan="5" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
+                        <td colSpan="6" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
                           No announcements drafted yet.
                         </td>
                       </tr>
@@ -4211,6 +4364,68 @@ export function SuperAdminDashboard() {
                           </div>
                         </div>
                       )}
+
+                      {Array.isArray(detailModal.data.documents) && detailModal.data.documents.length > 0 && (
+                        <div>
+                          <h4 style={{ fontSize: '0.9rem', fontWeight: 700, margin: '1rem 0 0.5rem' }}>Submitted Documents</h4>
+                          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            {detailModal.data.documents.map((doc, idx) => (
+                              <span key={idx} className="admin-badge admin-badge-gray">
+                                📄 {doc.name || doc.title || JSON.stringify(doc)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {detailModal.type === 'DISPUTE' && (
+                    <div>
+                      <div className="admin-detail-grid">
+                        <div className="admin-detail-item">
+                          <div className="admin-detail-label">Dispute Title</div>
+                          <div className="admin-detail-value">{detailModal.data.title}</div>
+                        </div>
+                        <div className="admin-detail-item">
+                          <div className="admin-detail-label">Equb Group</div>
+                          <div className="admin-detail-value">{detailModal.data.group_name || 'General Group'}</div>
+                        </div>
+                        <div className="admin-detail-item">
+                          <div className="admin-detail-label">Category</div>
+                          <div className="admin-detail-value">{detailModal.data.category}</div>
+                        </div>
+                        <div className="admin-detail-item">
+                          <div className="admin-detail-label">Status</div>
+                          <div className="admin-detail-value">{detailModal.data.status}</div>
+                        </div>
+                        <div className="admin-detail-item">
+                          <div className="admin-detail-label">Reported On</div>
+                          <div className="admin-detail-value">
+                            {detailModal.data.created_at ? new Date(detailModal.data.created_at).toLocaleString() : 'N/A'}
+                          </div>
+                        </div>
+                        {detailModal.data.reporter_name && (
+                          <div className="admin-detail-item">
+                            <div className="admin-detail-label">Reporter</div>
+                            <div className="admin-detail-value">{detailModal.data.reporter_name}</div>
+                          </div>
+                        )}
+                      </div>
+
+                      <h4 style={{ fontSize: '0.9rem', fontWeight: 700, margin: '1rem 0 0.5rem' }}>Complaint Description</h4>
+                      <div style={{ padding: '0.75rem', backgroundColor: '#f8fafc', borderRadius: '6px', fontSize: '0.85rem', color: '#334155', whiteSpace: 'pre-wrap' }}>
+                        {detailModal.data.description || 'No description provided.'}
+                      </div>
+
+                      {detailModal.data.resolution_notes && (
+                        <div>
+                          <h4 style={{ fontSize: '0.9rem', fontWeight: 700, margin: '1rem 0 0.5rem' }}>Resolution / Review Notes</h4>
+                          <div style={{ padding: '0.75rem', backgroundColor: '#eff6ff', borderRadius: '6px', fontSize: '0.85rem', color: '#1e3a8a', whiteSpace: 'pre-wrap' }}>
+                            {detailModal.data.resolution_notes}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -4554,14 +4769,15 @@ export function SuperAdminDashboard() {
                       </div>
 
                       <div>
-                        <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '0.2rem' }}>Current Password (Optional)</label>
+                        <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '0.2rem' }}>Current Password *</label>
                         <div style={{ position: 'relative' }}>
                           <input
                             type={showCurrentPwd ? 'text' : 'password'}
+                            required={changePasswordOpen}
                             autoComplete="current-password"
                             className="form-input"
                             style={{ paddingRight: '2.5rem' }}
-                            placeholder="Enter current password or leave blank"
+                            placeholder="Enter your current password"
                             value={profileForm.current_password}
                             onChange={(e) => setProfileForm({ ...profileForm, current_password: e.target.value })}
                           />
@@ -4573,9 +4789,6 @@ export function SuperAdminDashboard() {
                           >
                             {showCurrentPwd ? <EyeOff size={16} /> : <Eye size={16} />}
                           </button>
-                        </div>
-                        <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.25rem' }}>
-                          Default platform password is <code>AdminPass123!</code>
                         </div>
                       </div>
 
@@ -4991,7 +5204,7 @@ export function SuperAdminDashboard() {
                       <option value="">-- Choose Organizer --</option>
                       {organizers.map(org => (
                         <option key={org.id} value={org.id}>
-                          {org.full_name} ({org.email}) - {org.organizer_profile_summary?.business_name || 'Organizer'}
+                          {org.full_name} ({org.email}) - {org.business_name || org.organizer_profile_summary?.business_name || 'Organizer'}
                         </option>
                       ))}
                     </select>

@@ -303,8 +303,38 @@ export const api = {
   // Bidirectional Chat
   getChatContacts: () => request('/api/v1/chat/contacts/'),
   getChatMessages: (recipientId) => request(`/api/v1/chat/messages/?recipient_id=${recipientId}`),
-  sendChatMessage: (recipientId, message, groupId = null) => request('/api/v1/chat/messages/', {
+  sendChatMessage: (recipientId, message, groupId = null, replyToId = null) => request('/api/v1/chat/messages/', {
     method: 'POST',
-    body: { recipient_id: recipientId, message, group_id: groupId }
+    body: {
+      recipient_id: recipientId,
+      message,
+      group_id: groupId,
+      ...(replyToId ? { reply_to_id: replyToId } : {})
+    }
+  }),
+  editChatMessage: (messageId, message) => request(`/api/v1/chat/messages/${messageId}/`, {
+    method: 'PATCH',
+    body: { message }
+  }),
+  deleteChatMessage: (messageId, scope = 'everyone') => request(`/api/v1/chat/messages/${messageId}/?scope=${encodeURIComponent(scope)}`, {
+    method: 'DELETE'
+  }),
+  bulkDeleteChatMessages: (messageIds, alsoDeleteForRecipient = false) => request('/api/v1/chat/messages/bulk-delete/', {
+    method: 'POST',
+    body: {
+      message_ids: messageIds,
+      also_delete_for_recipient: alsoDeleteForRecipient
+    }
+  }),
+  togglePinChatMessage: (messageId, isPinned = null) => request(`/api/v1/chat/messages/${messageId}/pin/`, {
+    method: 'POST',
+    body: isPinned === null ? {} : { is_pinned: isPinned }
+  }),
+  forwardChatMessage: (messageId, recipientIds, groupId = null) => request(`/api/v1/chat/messages/${messageId}/forward/`, {
+    method: 'POST',
+    body: {
+      recipient_ids: Array.isArray(recipientIds) ? recipientIds : [recipientIds],
+      ...(groupId ? { group_id: groupId } : {})
+    }
   }),
 };

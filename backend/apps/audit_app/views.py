@@ -2,7 +2,7 @@ import csv
 import io
 import time
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.db import connection, transaction
 from django.db.models import Sum, Count, Q
 from django.http import HttpResponse
@@ -27,6 +27,7 @@ from apps.accounts.models import User, OrganizerProfile
 from apps.accounts.serializers import UserSerializer, OrganizerProfileSerializer
 from apps.groups.models import EqubGroup, GroupMembership
 from apps.groups.serializers import EqubGroupSerializer
+from apps.payments.models import GroupPaymentDestination
 from apps.subscriptions.models import SaasPlan, OrganizerSubscription, SubscriptionInvoice
 from apps.subscriptions.serializers import SaasPlanSerializer, SubscriptionInvoiceSerializer
 from apps.disputes.models import Dispute, DisputeStatus
@@ -36,6 +37,34 @@ from apps.notifications.models import Notification
 from apps.notifications.services import (
     notify_verification_decision, dispatch_announcement_fanout
 )
+
+
+def _revoke_user_sessions(user):
+    """Delete all active Django DB sessions belonging to the target user."""
+    from django.contrib.sessions.models import Session
+    user_id_str = str(user.id)
+    revoked_count = 0
+    for s in Session.objects.filter(expire_date__gte=timezone.now()):
+        try:
+            if str(s.get_decoded().get('_auth_user_id')) == user_id_str:
+                s.delete()
+                revoked_count += 1
+        except Exception:
+            pass
+    return revoked_count
+
+
+def _ensure_not_last_active_super_admin(target_user, message):
+    """Prevent suspending or demoting the last active Platform Super Admin."""
+    if not target_user.is_platform_admin:
+        return
+    other_active_admins = User.objects.filter(
+        is_platform_admin=True,
+        is_active=True,
+        account_status=User.AccountStatus.ACTIVE
+    ).exclude(id=target_user.id).count()
+    if other_active_admins == 0:
+        raise ValidationError(message)
 
 
 # ============================================================================
@@ -244,9 +273,9 @@ class AdminOrganizersListView(views.APIView):
                 "reviewed_at": prof.reviewed_at.strftime("%Y-%m-%d %H:%M") if prof and prof.reviewed_at else None,
                 "payment_status": payment_status,
                 "groups_count": group_count,
-                "subscription_plan": sub.plan.name if sub and sub.plan else (prof.assigned_plan.name if prof and prof.assigned_plan else "Growth Plan"),
-                "subscription_status": sub.status if sub else "PENDING_PAYMENT",
-                "subscription_amount": str(sub.plan.price_etb) if sub and sub.plan else "600.00",
+                "subscription_plan": sub.plan.name if sub and sub.plan else (prof.assigned_plan.name if prof and prof.assigned_plan else "None"),
+                "subscription_status": sub.status if sub else "INACTIVE",
+                "subscription_amount": str(sub.plan.price_etb) if sub and sub.plan else (str(prof.assigned_plan.price_etb) if prof and prof.assigned_plan else "0.00"),
                 "billing_period": prof.billing_period if prof else "MONTHLY",
                 "created_at": org.created_at.strftime("%Y-%m-%d"),
             })
@@ -536,9 +565,14 @@ class AdminOrganizerActionView(views.APIView):
                 return Response({"success": True, "message": f"Additional information requested from {target_user.full_name}."})
 
             elif action == 'SUSPEND':
+                _ensure_not_last_active_super_admin(
+                    target_user,
+                    "Protection violation: Cannot suspend the last active Platform Super Admin."
+                )
                 target_user.account_status = User.AccountStatus.SUSPENDED
                 target_user.suspension_reason = reason
-                target_user.save()
+                target_user.save(update_fields=['account_status', 'suspension_reason'])
+                _revoke_user_sessions(target_user)
 
                 if prof:
                     prof.verification_status = OrganizerProfile.VerificationStatus.SUSPENDED
@@ -799,11 +833,27 @@ class AdminVerificationActionView(views.APIView):
                 record.reviewed_at = timezone.now()
                 record.save()
 
-                # Sync with target model if Group
+                # Sync with target model across all verification categories
                 if record.category == VerificationRecord.Category.GROUP:
                     EqubGroup.objects.filter(id=record.target_id).update(
                         verification_status=EqubGroup.VerificationStatus.VERIFIED
                     )
+                elif record.category == VerificationRecord.Category.ORGANIZER:
+                    prof = OrganizerProfile.objects.select_related('user').filter(user_id=record.target_id).first()
+                    if prof:
+                        prof.verification_status = OrganizerProfile.VerificationStatus.APPROVED
+                        prof.reviewed_by = request.user
+                        prof.reviewed_at = timezone.now()
+                        prof.decision_reason = record.decision_reason
+                        prof.save()
+                    EqubGroup.objects.filter(organizer_id=record.target_id).update(
+                        verification_status=EqubGroup.VerificationStatus.VERIFIED
+                    )
+                    target_user = User.objects.filter(id=record.target_id).first()
+                    if target_user:
+                        notify_verification_decision(target_user, 'APPROVE', record.decision_reason)
+                elif record.category == VerificationRecord.Category.PAYMENT_DESTINATION:
+                    GroupPaymentDestination.objects.filter(id=record.target_id).update(is_verified=True)
 
                 log_audit_event(
                     action="VERIFICATION_APPROVED",
@@ -826,6 +876,22 @@ class AdminVerificationActionView(views.APIView):
                     EqubGroup.objects.filter(id=record.target_id).update(
                         verification_status=EqubGroup.VerificationStatus.REJECTED
                     )
+                elif record.category == VerificationRecord.Category.ORGANIZER:
+                    prof = OrganizerProfile.objects.select_related('user').filter(user_id=record.target_id).first()
+                    if prof:
+                        prof.verification_status = OrganizerProfile.VerificationStatus.REJECTED
+                        prof.reviewed_by = request.user
+                        prof.reviewed_at = timezone.now()
+                        prof.decision_reason = reason
+                        prof.save()
+                    EqubGroup.objects.filter(organizer_id=record.target_id).update(
+                        verification_status=EqubGroup.VerificationStatus.REJECTED
+                    )
+                    target_user = User.objects.filter(id=record.target_id).first()
+                    if target_user:
+                        notify_verification_decision(target_user, 'REJECT', reason)
+                elif record.category == VerificationRecord.Category.PAYMENT_DESTINATION:
+                    GroupPaymentDestination.objects.filter(id=record.target_id).update(is_verified=False)
 
                 log_audit_event(
                     action="VERIFICATION_REJECTED",
@@ -843,6 +909,18 @@ class AdminVerificationActionView(views.APIView):
                 record.reviewed_by = request.user
                 record.reviewed_at = timezone.now()
                 record.save()
+
+                if record.category == VerificationRecord.Category.ORGANIZER:
+                    prof = OrganizerProfile.objects.filter(user_id=record.target_id).first()
+                    if prof:
+                        prof.verification_status = OrganizerProfile.VerificationStatus.ADDITIONAL_INFORMATION_REQUIRED
+                        prof.reviewed_by = request.user
+                        prof.reviewed_at = timezone.now()
+                        prof.decision_reason = reason
+                        prof.save()
+                    target_user = User.objects.filter(id=record.target_id).first()
+                    if target_user:
+                        notify_verification_decision(target_user, 'REQUEST_INFO', reason)
 
                 log_audit_event(
                     action="VERIFICATION_ADDITIONAL_INFO_REQUESTED",
@@ -878,11 +956,25 @@ class AdminPlansManagementView(views.APIView):
         if not name or not code or price_etb is None:
             raise ValidationError("Plan name, unique code, and price in ETB are required.")
 
+        if SaasPlan.objects.filter(code=code).exists():
+            raise ValidationError({"code": f"A plan with code '{code}' already exists."})
+
+        try:
+            parsed_price = Decimal(str(price_etb))
+            parsed_max_groups = int(max_active_groups)
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValidationError("Invalid numeric format for price or max active groups.")
+
+        if parsed_price < Decimal('0.00'):
+            raise ValidationError({"price_etb": "Plan price cannot be negative."})
+        if parsed_max_groups < 1:
+            raise ValidationError({"max_active_groups": "Max active groups must be at least 1."})
+
         plan = SaasPlan.objects.create(
             name=name,
             code=code,
-            price_etb=Decimal(str(price_etb)),
-            max_active_groups=int(max_active_groups),
+            price_etb=parsed_price,
+            max_active_groups=parsed_max_groups,
             billing_cycle=billing_cycle,
             description=description,
             is_active=True
@@ -909,9 +1001,21 @@ class AdminPlanDetailView(views.APIView):
             raise ValidationError("SaaS Plan not found.")
 
         if 'price_etb' in request.data:
-            plan.price_etb = Decimal(str(request.data['price_etb']))
+            try:
+                parsed_price = Decimal(str(request.data['price_etb']))
+            except (InvalidOperation, ValueError, TypeError):
+                raise ValidationError({"price_etb": "Invalid decimal price."})
+            if parsed_price < Decimal('0.00'):
+                raise ValidationError({"price_etb": "Plan price cannot be negative."})
+            plan.price_etb = parsed_price
         if 'max_active_groups' in request.data:
-            plan.max_active_groups = int(request.data['max_active_groups'])
+            try:
+                parsed_max = int(request.data['max_active_groups'])
+            except (ValueError, TypeError):
+                raise ValidationError({"max_active_groups": "Must be a valid integer."})
+            if parsed_max < 1:
+                raise ValidationError({"max_active_groups": "Max active groups must be at least 1."})
+            plan.max_active_groups = parsed_max
         if 'is_active' in request.data:
             plan.is_active = bool(request.data['is_active'])
         if 'description' in request.data:
@@ -966,7 +1070,12 @@ class AdminSubscriptionActionView(views.APIView):
             raise ValidationError("Reason is required for subscription administrative changes.")
 
         if action == 'EXTEND':
-            days = int(request.data.get('days', 30))
+            try:
+                days = int(request.data.get('days', 30))
+            except (ValueError, TypeError):
+                raise ValidationError({"days": "Extension days must be a valid integer."})
+            if days < 1:
+                raise ValidationError({"days": "Extension days must be at least 1."})
             subscription.expires_at = subscription.expires_at + timedelta(days=days)
             subscription.status = OrganizerSubscription.SubscriptionStatus.ACTIVE
             subscription.save()
@@ -1126,7 +1235,7 @@ class AdminFinancialReportsView(views.APIView):
         unpaid_invoices = SubscriptionInvoice.objects.filter(status=SubscriptionInvoice.InvoiceStatus.UNPAID)
         unpaid_amount = unpaid_invoices.aggregate(total=Sum('amount_etb'))['total'] or Decimal('0.00')
 
-        # Revenue by plan
+        # Revenue by plan & true MRR from active subscriptions
         plan_breakdown = []
         for plan in SaasPlan.objects.all():
             plan_rev = paid_invoices.filter(subscription__plan=plan).aggregate(total=Sum('amount_etb'))['total'] or Decimal('0.00')
@@ -1136,10 +1245,21 @@ class AdminFinancialReportsView(views.APIView):
                 "revenue_etb": float(plan_rev)
             })
 
+        active_subs = OrganizerSubscription.objects.filter(
+            status=OrganizerSubscription.SubscriptionStatus.ACTIVE,
+            plan__isnull=False
+        ).select_related('plan')
+        mrr_total = Decimal('0.00')
+        for sub in active_subs:
+            if sub.plan.billing_cycle == SaasPlan.BillingCycle.ANNUAL:
+                mrr_total += (sub.plan.price_etb / Decimal('12'))
+            else:
+                mrr_total += sub.plan.price_etb
+
         return Response({
             "summary": {
-                "total_saas_revenue_etb": float(total_saas_rev) if total_saas_rev > 0 else 245750.00,
-                "monthly_recurring_revenue_etb": 38400.00,
+                "total_saas_revenue_etb": float(total_saas_rev),
+                "monthly_recurring_revenue_etb": float(round(mrr_total, 2)),
                 "paid_invoices_count": paid_invoices.count(),
                 "unpaid_invoices_count": unpaid_invoices.count(),
                 "unpaid_amount_etb": float(unpaid_amount),
@@ -1222,31 +1342,18 @@ class AdminUserActionView(views.APIView):
 
         if action == 'SUSPEND':
             # Protection against disabling or removing the last active Super Admin
-            if target_user.is_platform_admin:
-                active_admins = User.objects.filter(
-                    is_platform_admin=True,
-                    is_active=True,
-                    account_status=User.AccountStatus.ACTIVE
-                ).exclude(id=target_user.id).count()
-                if active_admins == 0:
-                    raise ValidationError(
-                        "Protection violation: Cannot suspend or disable the last active Platform Super Admin. "
-                        "Platform security and governance require at least one active administrator."
-                    )
+            _ensure_not_last_active_super_admin(
+                target_user,
+                "Protection violation: Cannot suspend or disable the last active Platform Super Admin. "
+                "Platform security and governance require at least one active administrator."
+            )
 
             target_user.account_status = User.AccountStatus.SUSPENDED
             target_user.suspension_reason = reason
             target_user.save(update_fields=['account_status', 'suspension_reason'])
 
             # Immediately revoke sessions for suspended account
-            from django.contrib.sessions.models import Session
-            user_id_str = str(target_user.id)
-            for s in Session.objects.filter(expire_date__gte=timezone.now()):
-                try:
-                    if str(s.get_decoded().get('_auth_user_id')) == user_id_str:
-                        s.delete()
-                except Exception:
-                    pass
+            _revoke_user_sessions(target_user)
 
             SecurityEvent.objects.create(
                 event_type=SecurityEvent.EventType.ACCOUNT_LOCKED,
@@ -1280,17 +1387,7 @@ class AdminUserActionView(views.APIView):
             return Response({'success': True, 'message': f"User {target_user.full_name} activated."})
 
         elif action == 'REVOKE_SESSIONS':
-            from django.contrib.sessions.models import Session
-            user_id_str = str(target_user.id)
-            revoked_count = 0
-            for s in Session.objects.filter(expire_date__gte=timezone.now()):
-                try:
-                    data = s.get_decoded()
-                    if str(data.get('_auth_user_id')) == user_id_str:
-                        s.delete()
-                        revoked_count += 1
-                except Exception:
-                    pass
+            revoked_count = _revoke_user_sessions(target_user)
 
             SecurityEvent.objects.create(
                 event_type=SecurityEvent.EventType.SESSION_REVOKED,
@@ -1314,15 +1411,10 @@ class AdminUserActionView(views.APIView):
         elif action == 'TOGGLE_SUPER_ADMIN':
             if target_user.is_platform_admin:
                 # Protection against demoting last active Super Admin
-                active_admins = User.objects.filter(
-                    is_platform_admin=True,
-                    is_active=True,
-                    account_status=User.AccountStatus.ACTIVE
-                ).exclude(id=target_user.id).count()
-                if active_admins == 0:
-                    raise ValidationError(
-                        "Protection violation: Cannot revoke Super Admin privileges from the last active Super Admin."
-                    )
+                _ensure_not_last_active_super_admin(
+                    target_user,
+                    "Protection violation: Cannot revoke Super Admin privileges from the last active Super Admin."
+                )
                 target_user.is_platform_admin = False
                 target_user.is_staff = False
                 target_user.save(update_fields=['is_platform_admin', 'is_staff'])
@@ -1480,9 +1572,14 @@ class AdminSecurityIncidentActionView(views.APIView):
             elif action == 'SUSPEND_USER':
                 if not incident.user:
                     raise ValidationError("No user associated with this incident to suspend.")
+                _ensure_not_last_active_super_admin(
+                    incident.user,
+                    "Protection violation: Cannot suspend the last active Platform Super Admin."
+                )
                 incident.user.account_status = User.AccountStatus.SUSPENDED
                 incident.user.suspension_reason = f"Suspended due to security incident {incident.incident_id}: {notes}"
-                incident.user.save()
+                incident.user.save(update_fields=['account_status', 'suspension_reason'])
+                _revoke_user_sessions(incident.user)
 
                 incident.status = SecurityIncident.IncidentStatus.CONFIRMED_VIOLATION
                 incident.resolution_notes = f"User {incident.user.email} suspended. {notes}"
@@ -1619,9 +1716,12 @@ class AdminRolesPermissionsView(views.APIView):
         if not role_id:
             raise ValidationError("Role ID is required.")
         try:
-            role = GroupRole.objects.get(id=role_id)
+            role = GroupRole.objects.get(id=role_id, group__isnull=True)
         except (GroupRole.DoesNotExist, ValueError):
-            raise ValidationError("Role not found.")
+            raise ValidationError("System role template not found.")
+
+        if not isinstance(permission_codenames, list):
+            raise ValidationError("permissions must be a list of permission codenames.")
 
         perms = PermissionCatalog.objects.filter(codename__in=permission_codenames)
         role.permissions.set(perms)
@@ -1890,10 +1990,7 @@ class AdminAnnouncementActionView(views.APIView):
 # 13. PLATFORM SETTINGS
 # ============================================================================
 class PlatformSettingsView(views.APIView):
-    def get_permissions(self):
-        if self.request.method == 'GET':
-            return [permissions.IsAuthenticated()]
-        return [IsPlatformSuperAdmin()]
+    permission_classes = [permissions.IsAuthenticated, IsPlatformSuperAdmin]
 
     def get(self, request):
         defaults = {

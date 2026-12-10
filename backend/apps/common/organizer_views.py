@@ -200,6 +200,17 @@ class OrganizerGroupsListView(views.APIView):
         if capacity < 2:
             raise ValidationError({'capacity': 'Capacity must be at least 2 members.'})
 
+        lottery_method = data.get('lottery_method', EqubGroup.LotteryMethod.METHOD_A)
+        if lottery_method not in EqubGroup.LotteryMethod.values:
+            raise ValidationError({'lottery_method': f'Invalid lottery method. Must be one of {EqubGroup.LotteryMethod.values}'})
+
+        try:
+            grace_period_days = int(data.get('grace_period_days', 3))
+        except (ValueError, TypeError):
+            raise ValidationError({'grace_period_days': 'Grace period days must be a valid integer.'})
+        if grace_period_days < 0 or grace_period_days > 30:
+            raise ValidationError({'grace_period_days': 'Grace period days must be between 0 and 30.'})
+
         start_date_val = data.get('start_date')
         if not start_date_val:
             start_date_val = date.today()
@@ -220,6 +231,8 @@ class OrganizerGroupsListView(views.APIView):
                 capacity=capacity,
                 start_date=start_date_val,
                 payout_method=data.get('payout_method', EqubGroup.PayoutMethod.ROTATION_ORDER),
+                lottery_method=lottery_method,
+                grace_period_days=grace_period_days,
                 allowed_payment_methods=data.get('allowed_payment_methods', ["DIGITAL_PROVIDER", "CASH", "BANK_TRANSFER"]),
                 rules_approval_threshold_percent=int(data.get('rules_approval_threshold_percent', 100)),
                 require_cash_second_confirmation=data.get('require_cash_second_confirmation', True)
@@ -968,7 +981,9 @@ class OrganizerGroupInvitationsView(views.APIView):
         # Check existing pending invite
         existing = group.invitations.filter(invited_email=email, status=GroupInvitation.InvitationStatus.PENDING).first()
         if existing and existing.expires_at > timezone.now():
-            return Response(GroupInvitationSerializer(existing).data)
+            existing_data = GroupInvitationSerializer(existing).data
+            existing_data['invite_url'] = f"/join?token={existing.token}"
+            return Response(existing_data)
 
         days_valid = int(request.data.get('expires_in_days', 7))
         token = uuid.uuid4().hex
@@ -1440,7 +1455,20 @@ class OrganizerGroupPayoutsView(views.APIView):
         # Calculate standard pool amount if not provided
         active_members_count = group.memberships.filter(status=GroupMembership.MembershipStatus.ACTIVE).count()
         default_pool = group.contribution_amount * active_members_count
-        amount = Decimal(str(amount_raw)) if amount_raw else default_pool
+        try:
+            amount = Decimal(str(amount_raw)) if amount_raw not in (None, '') else default_pool
+        except Exception:
+            raise ValidationError({"amount": "Invalid payout amount."})
+        if amount <= Decimal('0.00'):
+            raise ValidationError({"amount": "Payout amount must be greater than zero."})
+
+        open_period = group.periods.filter(status=ContributionPeriod.PeriodStatus.OPEN).first()
+        if open_period and Payout.objects.filter(
+            group=group,
+            period=open_period,
+            recipient_membership=recipient
+        ).exclude(status__in=[PayoutStatus.REJECTED, PayoutStatus.FAILED]).exists():
+            raise ValidationError({"recipient_membership_id": "A payout for this recipient has already been scheduled for the current period."})
 
         # Check treasury funds
         available_funds = get_group_available_funds(group)
@@ -1454,6 +1482,7 @@ class OrganizerGroupPayoutsView(views.APIView):
         with transaction.atomic():
             payout = Payout.objects.create(
                 group=group,
+                period=open_period,
                 recipient_membership=recipient,
                 amount=amount,
                 currency=group.currency,
@@ -1653,8 +1682,8 @@ class OrganizerVerificationStatusView(views.APIView):
             'license_issue_date': prof.license_issue_date if prof else None,
             'license_expiry_date': prof.license_expiry_date if prof else None,
             'verification_status': prof.verification_status if prof else (identity_record.status if identity_record else "NOT_SUBMITTED"),
-            'rejection_reason': getattr(prof, 'decision_reason', '') if prof else "",
-            'admin_notes': getattr(prof, 'verification_notes', '') if prof else (identity_record.review_notes if identity_record else ""),
+            'rejection_reason': getattr(prof, 'decision_reason', '') if prof else (identity_record.decision_reason if identity_record else ""),
+            'admin_notes': getattr(prof, 'verification_notes', '') if prof else (identity_record.decision_reason if identity_record else ""),
             'payment_status': prof.payment_status if prof else "PAYMENT_REQUIRED",
             'assigned_plan': prof.assigned_plan.name if (prof and prof.assigned_plan) else "Growth Plan"
         }
@@ -1665,7 +1694,7 @@ class OrganizerVerificationStatusView(views.APIView):
                 'status': prof.verification_status if prof else (identity_record.status if identity_record else "NOT_SUBMITTED"),
                 'submitted_at': identity_record.created_at if identity_record else None,
                 'notes': identity_record.submission_notes if identity_record else "",
-                'rejection_reason': getattr(prof, 'decision_reason', '') if prof else (identity_record.review_notes if identity_record else "")
+                'rejection_reason': getattr(prof, 'decision_reason', '') if prof else (identity_record.decision_reason if identity_record else "")
             },
             'equb_groups': group_statuses,
             'payment_destinations': dest_statuses,
@@ -1677,13 +1706,16 @@ class OrganizerVerificationStatusView(views.APIView):
         category = request.data.get('category', VerificationRecord.Category.ORGANIZER)
         submission_notes = request.data.get('submission_notes', '').strip()
 
+        raw_docs = request.data.get('documents', [])
+        documents = raw_docs if isinstance(raw_docs, list) else []
+
         record = VerificationRecord.objects.create(
             category=category,
             target_id=user.id,
             target_name=user.full_name,
             status=VerificationRecord.Status.PENDING,
             submission_notes=submission_notes,
-            documents=request.data.get('documents', {})
+            documents=documents
         )
 
         log_audit_event(
@@ -1993,71 +2025,23 @@ class OrganizerSubscriptionManagementView(views.APIView):
 
     def post(self, request):
         user = request.user
-        action = request.data.get('action')
+        if not (user.is_superuser or getattr(user, 'is_organizer', False) or hasattr(user, 'organizer_profile') or EqubGroup.objects.filter(organizer=user).exists()):
+            raise PermissionDenied("Only registered organizers can manage organizer SaaS subscriptions.")
+
+        action = (request.data.get('action') or '').strip().lower()
         plan_id = request.data.get('plan_id')
 
         sub = get_or_create_active_subscription(user)
-
         if action == 'renew':
-            # Renew active subscription for 30 days
-            base_time = max(timezone.now(), sub.expires_at or timezone.now())
-            sub.expires_at = base_time + timedelta(days=30)
-            sub.status = OrganizerSubscription.SubscriptionStatus.ACTIVE
-            sub.save(update_fields=['expires_at', 'status'])
+            target_plan_id = str(sub.plan_id) if sub and sub.plan_id else None
+        else:
+            if not plan_id:
+                raise ValidationError({"plan_id": "Target plan ID is required."})
+            target_plan_id = plan_id
 
-            # Generate paid invoice record
-            import secrets
-            SubscriptionInvoice.objects.create(
-                subscription=sub,
-                invoice_number=f"INV-{secrets.token_hex(4).upper()}",
-                amount_etb=sub.plan.price_etb if sub.plan else Decimal('600.00'),
-                status="PAID",
-                due_date=date.today(),
-                paid_at=timezone.now()
-            )
-
-            log_audit_event(
-                action="SUBSCRIPTION_RENEWED",
-                actor=user,
-                target_model="OrganizerSubscription",
-                target_id=sub.id,
-                details={"plan": sub.plan.name if sub.plan else "Growth Plan", "expires_at": sub.expires_at.isoformat()},
-                request=request
-            )
-
-            return Response({
-                'success': True,
-                'message': f"Subscription successfully renewed until {sub.expires_at.strftime('%b %d, %Y')}.",
-                'subscription': OrganizerSubscriptionSerializer(sub).data
-            })
-
-        if not plan_id:
-            raise ValidationError({"plan_id": "Target plan ID is required."})
-
-        try:
-            target_plan = SaasPlan.objects.get(id=plan_id, is_active=True)
-        except SaasPlan.DoesNotExist:
-            raise NotFound("Target plan not found.")
-
-        sub.plan = target_plan
-        sub.status = OrganizerSubscription.SubscriptionStatus.ACTIVE
-        sub.expires_at = timezone.now() + timedelta(days=30)
-        sub.save()
-
-        log_audit_event(
-            action="SUBSCRIPTION_PLAN_UPGRADED",
-            actor=user,
-            target_model="OrganizerSubscription",
-            target_id=sub.id,
-            details={"new_plan": target_plan.name, "fee": str(target_plan.price_etb)},
-            request=request
-        )
-
-        return Response({
-            'success': True,
-            'message': f"Successfully upgraded subscription to {target_plan.name}",
-            'subscription': OrganizerSubscriptionSerializer(sub).data
-        })
+        from apps.subscriptions.services import initiate_chapa_subscription_payment
+        result = initiate_chapa_subscription_payment(organizer=user, plan_id=target_plan_id)
+        return Response(result, status=status.HTTP_200_OK)
 
 
 class OrganizerSubscriptionPayView(views.APIView):
@@ -2071,15 +2055,13 @@ class OrganizerSubscriptionPayView(views.APIView):
     def post(self, request):
         user = request.user
         # Strict role enforcement: Only organizers can pay SaaS rent fees
-        if not (user.is_superuser or getattr(user, 'is_organizer', False) or hasattr(user, 'organizer_profile')):
+        if not (user.is_superuser or getattr(user, 'is_organizer', False) or hasattr(user, 'organizer_profile') or EqubGroup.objects.filter(organizer=user).exists()):
             raise PermissionDenied("Only registered organizers can pay organizer SaaS platform subscriptions.")
 
         action = request.data.get('action', '').strip().lower()
         tx_ref = request.data.get('tx_ref', '').strip()
-        payment_reference = request.data.get('payment_reference', '').strip()
-        provider = request.data.get('provider', '').strip().upper()
 
-        # Handle Verification
+        # Handle Verification via Chapa
         if action == 'verify' or (tx_ref and action != 'initiate'):
             if not tx_ref:
                 raise ValidationError({"tx_ref": "Transaction reference is required for verification."})
@@ -2087,73 +2069,7 @@ class OrganizerSubscriptionPayView(views.APIView):
             result = verify_chapa_subscription_payment(tx_ref, organizer=user)
             return Response(result, status=status.HTTP_200_OK)
 
-        # Handle Legacy test suite / manual confirmation fallback
-        if payment_reference and not payment_reference.startswith('SUB-ORG-') and not tx_ref:
-            prof = getattr(user, 'organizer_profile', None)
-            plan_id = request.data.get('plan_id')
-            if plan_id:
-                try:
-                    plan = SaasPlan.objects.get(id=plan_id, is_active=True)
-                except SaasPlan.DoesNotExist:
-                    raise ValidationError({"plan_id": "Invalid SaaS Plan ID."})
-            elif prof and prof.assigned_plan:
-                plan = prof.assigned_plan
-            else:
-                plan = SaasPlan.objects.filter(is_active=True).order_by('price_etb').first()
-
-            amount_etb = plan.price_etb if plan else Decimal('500.00')
-            tx_id = f"SUB-{secrets.token_hex(6).upper()}"
-
-            with transaction.atomic():
-                sub = OrganizerSubscription.objects.filter(organizer=user).order_by('-started_at').first()
-                if not sub:
-                    sub = OrganizerSubscription.objects.create(
-                        organizer=user,
-                        plan=plan,
-                        status=OrganizerSubscription.SubscriptionStatus.ACTIVE,
-                        started_at=timezone.now(),
-                        expires_at=timezone.now() + timedelta(days=30)
-                    )
-                else:
-                    sub.plan = plan
-                    sub.status = OrganizerSubscription.SubscriptionStatus.ACTIVE
-                    sub.started_at = timezone.now()
-                    sub.expires_at = timezone.now() + timedelta(days=30)
-                    sub.save()
-
-                invoice = SubscriptionInvoice.objects.create(
-                    subscription=sub,
-                    invoice_number=f"INV-{secrets.token_hex(4).upper()}",
-                    amount_etb=amount_etb,
-                    status=SubscriptionInvoice.InvoiceStatus.PAID,
-                    payment_method=provider or 'CHAPA',
-                    payment_reference=payment_reference,
-                    receipt_number=tx_id,
-                    paid_at=timezone.now(),
-                    due_date=timezone.now().date()
-                )
-
-                if prof:
-                    prof.payment_status = OrganizerProfile.PaymentStatus.PAYMENT_CONFIRMED
-                    prof.subscription_amount = amount_etb
-                    if not prof.assigned_plan and plan:
-                        prof.assigned_plan = plan
-                    prof.save(update_fields=['payment_status', 'subscription_amount', 'assigned_plan'])
-
-            is_accessible = prof.is_dashboard_accessible if prof else True
-            return Response({
-                'success': True,
-                'message': f"Subscription payment confirmed successfully.",
-                'receipt_number': tx_id,
-                'payment_reference': payment_reference,
-                'invoice_number': invoice.invoice_number,
-                'subscription_status': sub.status,
-                'payment_status': prof.payment_status if prof else 'PAYMENT_CONFIRMED',
-                'gate_unlocked': is_accessible,
-                'subscription': OrganizerSubscriptionSerializer(sub).data
-            }, status=status.HTTP_200_OK)
-
-        # Handle Payment Initiation via Chapa
+        # Handle Payment Initiation via Chapa (or free Starter activation)
         from apps.subscriptions.services import initiate_chapa_subscription_payment
         plan_id = request.data.get('plan_id')
         result = initiate_chapa_subscription_payment(organizer=user, plan_id=plan_id)

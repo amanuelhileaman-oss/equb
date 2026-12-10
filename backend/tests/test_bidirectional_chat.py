@@ -179,3 +179,186 @@ class BidirectionalChatTests(TestCase):
         self.assertEqual(len(contacts), 1)
         self.assertEqual(contacts[0]['role'], 'ORGANIZER')
         self.assertEqual(contacts[0]['id'], str(self.organizer.id))
+
+    def test_seen_receipt_double_check_state(self):
+        # Super Admin sends message -> initially unread (single check)
+        self.client.force_authenticate(user=self.super_admin)
+        send_res = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.organizer.id),
+            'message': 'Please verify monthly ledger.'
+        })
+        self.assertEqual(send_res.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(send_res.data['is_read'])
+        self.assertIsNone(send_res.data['read_at'])
+        msg_id = send_res.data['id']
+
+        # Organizer opens chat -> message marked read with read_at timestamp
+        self.client.force_authenticate(user=self.organizer)
+        self.client.get(f'/api/v1/chat/messages/?recipient_id={self.super_admin.id}')
+
+        # Super Admin refreshes thread -> sees is_read=True (double check)
+        self.client.force_authenticate(user=self.super_admin)
+        sa_get = self.client.get(f'/api/v1/chat/messages/?recipient_id={self.organizer.id}')
+        self.assertEqual(sa_get.status_code, status.HTTP_200_OK)
+        self.assertEqual(sa_get.data['messages'][0]['id'], msg_id)
+        self.assertTrue(sa_get.data['messages'][0]['is_read'])
+        self.assertIsNotNone(sa_get.data['messages'][0]['read_at'])
+
+    def test_edit_and_delete_own_message(self):
+        self.client.force_authenticate(user=self.organizer)
+        send_res = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.treasurer.id),
+            'message': 'Initial typo text'
+        })
+        msg_id = send_res.data['id']
+
+        # Recipient cannot edit sender's message
+        self.client.force_authenticate(user=self.treasurer)
+        forbidden_edit = self.client.patch(f'/api/v1/chat/messages/{msg_id}/', {
+            'message': 'Tampered text'
+        })
+        self.assertEqual(forbidden_edit.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Blank edit rejected
+        self.client.force_authenticate(user=self.organizer)
+        blank_edit = self.client.patch(f'/api/v1/chat/messages/{msg_id}/', {
+            'message': '   '
+        })
+        self.assertEqual(blank_edit.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Sender edits message
+        edit_res = self.client.patch(f'/api/v1/chat/messages/{msg_id}/', {
+            'message': 'Corrected ledger note'
+        })
+        self.assertEqual(edit_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(edit_res.data['message'], 'Corrected ledger note')
+        self.assertTrue(edit_res.data['is_edited'])
+        self.assertIsNotNone(edit_res.data['edited_at'])
+
+        # Recipient cannot delete sender's message
+        self.client.force_authenticate(user=self.treasurer)
+        forbidden_del = self.client.delete(f'/api/v1/chat/messages/{msg_id}/')
+        self.assertEqual(forbidden_del.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Sender deletes message
+        self.client.force_authenticate(user=self.organizer)
+        del_res = self.client.delete(f'/api/v1/chat/messages/{msg_id}/')
+        self.assertEqual(del_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(del_res.data['deleted'])
+        self.assertFalse(ChatMessage.objects.filter(id=msg_id).exists())
+
+    def test_reply_quote_and_cross_conversation_rejection(self):
+        # Organizer messages Member
+        self.client.force_authenticate(user=self.organizer)
+        orig_res = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.member.id),
+            'message': 'Contribution due Friday.'
+        })
+        orig_id = orig_res.data['id']
+
+        # Member replies quoting that message
+        self.client.force_authenticate(user=self.member)
+        reply_res = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.organizer.id),
+            'message': 'Got it, I will pay tomorrow.',
+            'reply_to_id': orig_id
+        })
+        self.assertEqual(reply_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(reply_res.data['reply_to'], uuid.UUID(orig_id))
+        self.assertEqual(reply_res.data['reply_to_preview']['message'], 'Contribution due Friday.')
+        self.assertEqual(reply_res.data['reply_to_preview']['sender_name'], 'Abebe Organizer')
+
+        # Cannot quote a message from a different conversation (Organizer <-> Treasurer)
+        self.client.force_authenticate(user=self.organizer)
+        cross_res = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.treasurer.id),
+            'message': 'Trying cross quote',
+            'reply_to_id': orig_id
+        })
+        self.assertEqual(cross_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_forward_message_respects_role_boundaries(self):
+        # Treasurer sends message to Organizer
+        self.client.force_authenticate(user=self.treasurer)
+        tre_msg = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.organizer.id),
+            'message': 'Bank slip verified for Round 3.'
+        })
+        tre_msg_id = tre_msg.data['id']
+
+        # Organizer forwards Treasurer's message to Super Admin (ALLOWED)
+        self.client.force_authenticate(user=self.organizer)
+        fwd_res = self.client.post(f'/api/v1/chat/messages/{tre_msg_id}/forward/', {
+            'recipient_ids': [str(self.super_admin.id)]
+        })
+        self.assertEqual(fwd_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(fwd_res.data['forwarded_count'], 1)
+        fwd_msg = fwd_res.data['messages'][0]
+        self.assertTrue(fwd_msg['is_forwarded'])
+        self.assertEqual(fwd_msg['forwarded_from_name'], 'Dawit Treasurer')
+        self.assertEqual(fwd_msg['message'], 'Bank slip verified for Round 3.')
+
+        # Forwarded messages cannot be edited
+        edit_fwd = self.client.patch(f'/api/v1/chat/messages/{fwd_msg["id"]}/', {
+            'message': 'Altered forward'
+        })
+        self.assertEqual(edit_fwd.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Treasurer cannot forward their message directly to Super Admin (FORBIDDEN)
+        self.client.force_authenticate(user=self.treasurer)
+        bad_fwd = self.client.post(f'/api/v1/chat/messages/{tre_msg_id}/forward/', {
+            'recipient_ids': [str(self.super_admin.id)]
+        })
+        self.assertEqual(bad_fwd.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Unrelated Member cannot forward Organizer <-> Treasurer message (FORBIDDEN)
+        self.client.force_authenticate(user=self.member)
+        unauth_fwd = self.client.post(f'/api/v1/chat/messages/{tre_msg_id}/forward/', {
+            'recipient_ids': [str(self.organizer.id)]
+        })
+        self.assertEqual(unauth_fwd.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_telegram_delete_for_me_vs_everyone_bulk_delete_and_pin(self):
+        # 1. Pin / Unpin message
+        self.client.force_authenticate(user=self.organizer)
+        m1 = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.member.id),
+            'message': 'Important rule notice.'
+        }).data
+        m2 = self.client.post('/api/v1/chat/messages/', {
+            'recipient_id': str(self.member.id),
+            'message': 'Second message to delete for self only.'
+        }).data
+
+        # Pin by recipient (Member) -> allowed
+        self.client.force_authenticate(user=self.member)
+        pin_res = self.client.post(f"/api/v1/chat/messages/{m1['id']}/pin/", {'is_pinned': True}, format='json')
+        self.assertEqual(pin_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(pin_res.data['is_pinned'])
+
+        # Unrelated Treasurer cannot pin
+        self.client.force_authenticate(user=self.treasurer)
+        bad_pin = self.client.post(f"/api/v1/chat/messages/{m1['id']}/pin/", {'is_pinned': True}, format='json')
+        self.assertEqual(bad_pin.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. Delete for me only (?scope=self) keeps message visible to peer
+        self.client.force_authenticate(user=self.member)
+        self_del = self.client.delete(f"/api/v1/chat/messages/{m2['id']}/?scope=self")
+        self.assertEqual(self_del.status_code, status.HTTP_200_OK)
+        self.assertEqual(self_del.data['scope'], 'self')
+
+        mem_msgs = self.client.get(f'/api/v1/chat/messages/?recipient_id={self.organizer.id}').data['messages']
+        self.assertEqual([x['id'] for x in mem_msgs], [m1['id']])
+
+        self.client.force_authenticate(user=self.organizer)
+        org_msgs = self.client.get(f'/api/v1/chat/messages/?recipient_id={self.member.id}').data['messages']
+        self.assertEqual(len(org_msgs), 2)
+
+        # 3. Bulk delete for everyone by sender removes for both
+        bulk_res = self.client.post('/api/v1/chat/messages/bulk-delete/', {
+            'message_ids': [m1['id'], m2['id']],
+            'also_delete_for_recipient': True
+        }, format='json')
+        self.assertEqual(bulk_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bulk_res.data['deleted_count'], 2)
+        self.assertFalse(ChatMessage.objects.filter(id__in=[m1['id'], m2['id']]).exists())

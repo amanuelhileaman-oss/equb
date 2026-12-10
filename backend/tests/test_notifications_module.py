@@ -5,8 +5,9 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from apps.accounts.models import User, OrganizerProfile
 from apps.groups.models import EqubGroup, GroupMembership
+from apps.payments.models import GroupPaymentDestination
 from apps.authorization.models import GroupRole
-from apps.audit_app.models import Announcement
+from apps.audit_app.models import Announcement, VerificationRecord
 from apps.notifications.models import Notification
 from apps.notifications.services import (
     send_platform_notification, dispatch_announcement_fanout,
@@ -71,8 +72,16 @@ class NotificationsAndProfileTests(TestCase):
         self.assertEqual(self.admin.phone_number, "0911999999")
         self.assertEqual(self.admin.preferred_language, "am")
 
-        # 2. Update password as authenticated platform admin
+        # 2. Password update without current_password must be rejected even for superadmin
+        res_missing = self.client.patch("/api/v1/auth/me/", {
+            "new_password": "NewAdminPass123!",
+            "confirm_new_password": "NewAdminPass123!"
+        })
+        self.assertEqual(res_missing.status_code, 400)
+
+        # 3. Update password with valid current_password
         res = self.client.patch("/api/v1/auth/me/", {
+            "current_password": "AdminPass123!",
             "new_password": "NewAdminPass123!",
             "confirm_new_password": "NewAdminPass123!"
         })
@@ -279,4 +288,70 @@ class NotificationsAndProfileTests(TestCase):
         # Error Logs & Security Events
         self.assertIn("error_logs", data)
         self.assertIn("total_security_events_24h", data['error_logs'])
+
+    def test_superadmin_regressions_fixes(self):
+        """Verify security and functionality fixes across announcements, reports, verifications, and settings."""
+        # 1. Non-admin cannot read platform settings
+        self.client.force_authenticate(user=self.member)
+        res_forbidden = self.client.get("/api/v1/admin/settings/")
+        self.assertEqual(res_forbidden.status_code, 403)
+
+        self.client.force_authenticate(user=self.admin)
+
+        # 2. Announcement fanout to ORGANIZERS uses organized_groups relation cleanly
+        res_ann = self.client.post("/api/v1/admin/announcements/", {
+            "title": "Organizer Policy Update",
+            "content": "Please review updated verification terms.",
+            "target_audience": "ORGANIZERS",
+            "publish_now": True
+        }, format="json")
+        self.assertEqual(res_ann.status_code, 201)
+        self.assertTrue(
+            Notification.objects.filter(
+                user=self.organizer,
+                title__icontains="Organizer Policy Update"
+            ).exists()
+        )
+
+        # 3. Financial reports do not return hardcoded fallback numbers
+        res_fin = self.client.get("/api/v1/admin/reports/financial/")
+        self.assertEqual(res_fin.status_code, 200)
+        self.assertEqual(res_fin.data["summary"]["total_saas_revenue_etb"], 0.0)
+        self.assertEqual(res_fin.data["summary"]["monthly_recurring_revenue_etb"], 0.0)
+
+        # 4. Verification Center action syncs ORGANIZER and PAYMENT_DESTINATION targets
+        org_ver = VerificationRecord.objects.create(
+            category=VerificationRecord.Category.ORGANIZER,
+            target_id=str(self.organizer.id),
+            target_name=self.org_profile.business_name,
+            status=VerificationRecord.Status.PENDING
+        )
+        res_org_ver = self.client.post(f"/api/v1/admin/verifications/{org_ver.id}/action/", {
+            "action": "APPROVE",
+            "reason": "License checked"
+        }, format="json")
+        self.assertEqual(res_org_ver.status_code, 200)
+        self.org_profile.refresh_from_db()
+        self.assertEqual(self.org_profile.verification_status, OrganizerProfile.VerificationStatus.APPROVED)
+
+        dest = GroupPaymentDestination.objects.create(
+            group=self.group,
+            provider_or_bank="Telebirr",
+            account_name="Alpha Equb",
+            account_number="0911223344",
+            is_verified=False
+        )
+        dest_ver = VerificationRecord.objects.create(
+            category=VerificationRecord.Category.PAYMENT_DESTINATION,
+            target_id=str(dest.id),
+            target_name=dest.account_name,
+            status=VerificationRecord.Status.PENDING
+        )
+        res_dest_ver = self.client.post(f"/api/v1/admin/verifications/{dest_ver.id}/action/", {
+            "action": "APPROVE",
+            "reason": "Account ownership verified"
+        }, format="json")
+        self.assertEqual(res_dest_ver.status_code, 200)
+        dest.refresh_from_db()
+        self.assertTrue(dest.is_verified)
 

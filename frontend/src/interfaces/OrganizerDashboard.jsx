@@ -204,6 +204,7 @@ export function OrganizerDashboard() {
   const [groupPayoutsData, setGroupPayoutsData] = useState(null);
   const [payoutStatusFilter, setPayoutStatusFilter] = useState('ALL');
   const [selectedReportType, setSelectedReportType] = useState('COMPLIANCE');
+  const [groupSearch, setGroupSearch] = useState('');
 
   // Add Member State
   const [addMemberForm, setAddMemberForm] = useState({
@@ -492,11 +493,12 @@ export function OrganizerDashboard() {
       setLoading(true);
       setError('');
       loadPersonalContributions();
-      const [dashRes, grpsRes, subRes, verifRes] = await Promise.allSettled([
+      const [dashRes, grpsRes, subRes, verifRes, ticketsRes] = await Promise.allSettled([
         api.getOrganizerDashboard(),
         api.getOrganizerGroups(),
         api.getOrganizerSubscription(),
-        api.getOrganizerVerification()
+        api.getOrganizerVerification(),
+        api.getOrganizerSupportTickets()
       ]);
 
       if (dashRes.status === 'fulfilled' && dashRes.value) {
@@ -520,6 +522,10 @@ export function OrganizerDashboard() {
 
       if (verifRes.status === 'fulfilled' && verifRes.value) {
         setVerificationData(verifRes.value);
+      }
+
+      if (ticketsRes.status === 'fulfilled' && Array.isArray(ticketsRes.value)) {
+        setSupportTickets(ticketsRes.value);
       }
     } catch (err) {
       setError(err.message || 'Failed to initialize organizer dashboard.');
@@ -632,14 +638,15 @@ export function OrganizerDashboard() {
 
   // Open Resolution Modal (Dropdown 2: A, B, C)
   const handleOpenResolveModal = (c) => {
+    const overdueAmt = Number(c.outstanding_amount ?? c.amount_overdue ?? 0);
     setSelectedOverdueCase(c);
     setResolutionChoice('CONTINUE_WAITING');
     setWaitingDays(3);
-    setWaitingReason(`Granted 3-day extension to clear ETB ${Number(c.amount_overdue || 0).toLocaleString()} balance.`);
-    const half = Math.round(Number(c.amount_overdue || 0) / 2);
+    setWaitingReason(`Granted 3-day extension to clear ETB ${overdueAmt.toLocaleString()} balance.`);
+    const half = Math.round(overdueAmt / 2);
     setAgreementInstallments([
       { amount: String(half), due_date: new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0] },
-      { amount: String(Number(c.amount_overdue || 0) - half), due_date: new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0] }
+      { amount: String(Math.max(0, overdueAmt - half)), due_date: new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0] }
     ]);
     setReviewReason(`Unresolved contribution obligation exceeding grace period by ${c.days_overdue || 0} days.`);
     setReviewDecision('REPLACE_MEMBER');
@@ -654,28 +661,55 @@ export function OrganizerDashboard() {
     try {
       setResolvingCase(true);
       setError('');
+      const overdueAmt = selectedOverdueCase.outstanding_amount ?? selectedOverdueCase.amount_overdue ?? 0;
       const payload = { resolution_choice: resolutionChoice };
       if (resolutionChoice === 'CONTINUE_WAITING') {
         payload.follow_up_days = parseInt(waitingDays, 10);
         payload.reason = waitingReason;
       } else if (resolutionChoice === 'PAYMENT_AGREEMENT') {
         payload.reason = agreementReason;
-        payload.total_amount = selectedOverdueCase.amount_overdue;
+        payload.total_amount = overdueAmt;
         payload.installments = agreementInstallments.map((inst, idx) => ({
           installment_number: idx + 1,
           amount: parseFloat(inst.amount),
           due_date: inst.due_date
         }));
       } else if (resolutionChoice === 'MEMBERSHIP_REVIEW') {
-        payload.reason = reviewReason;
-        payload.review_decision = reviewDecision;
-        if (reviewDecision === 'REPLACE_MEMBER' && replacementUserId) {
-          payload.replacement_user_id = replacementUserId;
+        if (reviewDecision === 'REPLACE_MEMBER' && !replacementUserId) {
+          setError('Please select a replacement candidate when choosing Replace Member.');
+          setResolvingCase(false);
+          return;
         }
+        payload.reason = reviewReason;
+        payload.notes = reviewReason;
       }
 
       const res = await api.resolveOrganizerOverdueCase(selectedGroup.id, selectedOverdueCase.id, payload);
-      setSuccessMsg(res.message || 'Overdue case resolution applied successfully!');
+
+      // Step 2 for Option C: immediately record the selected review decision
+      let finalMsg = res.message || 'Overdue case resolution applied successfully!';
+      if (resolutionChoice === 'MEMBERSHIP_REVIEW' && res?.case?.membership_review?.id) {
+        const decisionMap = {
+          REPLACE_MEMBER: 'REPLACE_MEMBERSHIP',
+          REMOVE_MEMBER: 'TERMINATE_AND_COLLECT',
+          REINSTATE_MEMBER: 'RETAIN_WITH_WARNING'
+        };
+        const mappedDecision = decisionMap[reviewDecision] || 'RETAIN_WITH_WARNING';
+        const decisionRes = await api.recordOrganizerReviewDecision(
+          selectedGroup.id,
+          res.case.membership_review.id,
+          {
+            decision: mappedDecision,
+            ...(mappedDecision === 'REPLACE_MEMBERSHIP' ? { replacement_user_id: replacementUserId } : {}),
+            notes: reviewReason
+          }
+        );
+        if (decisionRes?.message) {
+          finalMsg = decisionRes.message;
+        }
+      }
+
+      setSuccessMsg(finalMsg);
       setShowResolveModal(false);
       setSelectedOverdueCase(null);
       await loadGroupSubData(selectedGroup.id);
@@ -709,7 +743,10 @@ export function OrganizerDashboard() {
 
   // Join Selected Group as Member
   const handleJoinSelectedGroupAsMember = async () => {
-    if (!selectedGroup) return;
+    if (!selectedGroup) {
+      setError('Please create or select an Equb group first before joining as a member.');
+      return;
+    }
     try {
       setLoading(true);
       setError('');
@@ -741,7 +778,14 @@ export function OrganizerDashboard() {
   // Member Invitation
   const handleInviteMember = async (e) => {
     e.preventDefault();
-    if (!selectedGroup || !inviteEmail) return;
+    if (!selectedGroup) {
+      setError('Please create or select an Equb group first before generating an invitation link.');
+      return;
+    }
+    if (!inviteEmail) {
+      setError('Please enter a prospective member email address.');
+      return;
+    }
     try {
       setError('');
       const res = await api.createOrganizerGroupInvitation(selectedGroup.id, inviteEmail, 7);
@@ -770,7 +814,14 @@ export function OrganizerDashboard() {
 
   // Treasurer Assignment
   const handleAssignTreasurer = async () => {
-    if (!selectedGroup || !selectedTreasurerMemberId) return;
+    if (!selectedGroup) {
+      setError('Please create or select an Equb group first before assigning a Treasurer.');
+      return;
+    }
+    if (!selectedTreasurerMemberId) {
+      setError('Please select an active member from the list to assign as Treasurer.');
+      return;
+    }
     try {
       setError('');
       await api.organizerTreasurerAction(selectedGroup.id, 'assign', selectedTreasurerMemberId);
@@ -926,7 +977,10 @@ export function OrganizerDashboard() {
   // Add Member Directly
   const handleAddMember = async (e) => {
     e.preventDefault();
-    if (!selectedGroup) return;
+    if (!selectedGroup) {
+      setError('Please create or select an Equb group first before adding members.');
+      return;
+    }
     try {
       setError('');
       const payload = {
@@ -1848,102 +1902,89 @@ export function OrganizerDashboard() {
                     </div>
                   </div>
 
-                  {/* High Quality Inline SVG Multi-Line Chart */}
-                  <div className="org-chart-container">
-                    <svg viewBox="0 0 500 180" style={{ width: '100%', height: '100%', overflow: 'visible' }}>
-                      {/* Grid Lines */}
-                      <line x1="40" y1="20" x2="480" y2="20" stroke="#f1f5f9" strokeWidth="1" />
-                      <line x1="40" y1="55" x2="480" y2="55" stroke="#f1f5f9" strokeWidth="1" />
-                      <line x1="40" y1="90" x2="480" y2="90" stroke="#f1f5f9" strokeWidth="1" />
-                      <line x1="40" y1="125" x2="480" y2="125" stroke="#f1f5f9" strokeWidth="1" />
-                      <line x1="40" y1="160" x2="480" y2="160" stroke="#e2e8f0" strokeWidth="1" />
+                  {/* Dynamic Inline SVG Multi-Line Chart bound to dashData.groups_performance */}
+                  {(() => {
+                    const perf = (dashData?.groups_performance && dashData.groups_performance.length > 0)
+                      ? dashData.groups_performance
+                      : [
+                          { month: 'Jan', groups: 0, members: 0 },
+                          { month: 'Feb', groups: 0, members: 0 },
+                          { month: 'Mar', groups: 0, members: 0 },
+                          { month: 'Apr', groups: 0, members: 0 },
+                          { month: 'May', groups: 0, members: 0 },
+                          { month: 'Jun', groups: groups.length, members: kpis.total_members || 0 }
+                        ];
+                    const maxGroups = Math.max(4, ...perf.map(p => Number(p.groups || 0)));
+                    const maxMembers = Math.max(4, ...perf.map(p => Number(p.members || 0)));
+                    const xStep = perf.length > 1 ? 400 / (perf.length - 1) : 0;
+                    const ptsGroups = perf.map((p, i) => `${60 + i * xStep},${160 - (Number(p.groups || 0) / maxGroups) * 135}`);
+                    const ptsMembers = perf.map((p, i) => `${60 + i * xStep},${160 - (Number(p.members || 0) / maxMembers) * 135}`);
 
-                      {/* Y-Axis Labels */}
-                      <text x="25" y="24" fontSize="10" fill="#94a3b8" textAnchor="end">4</text>
-                      <text x="25" y="59" fontSize="10" fill="#94a3b8" textAnchor="end">3</text>
-                      <text x="25" y="94" fontSize="10" fill="#94a3b8" textAnchor="end">2</text>
-                      <text x="25" y="129" fontSize="10" fill="#94a3b8" textAnchor="end">1</text>
-                      <text x="25" y="164" fontSize="10" fill="#94a3b8" textAnchor="end">0</text>
+                    return (
+                      <div className="org-chart-container">
+                        <svg viewBox="0 0 500 180" style={{ width: '100%', height: '100%', overflow: 'visible' }}>
+                          <line x1="40" y1="25" x2="480" y2="25" stroke="#f1f5f9" strokeWidth="1" />
+                          <line x1="40" y1="59" x2="480" y2="59" stroke="#f1f5f9" strokeWidth="1" />
+                          <line x1="40" y1="93" x2="480" y2="93" stroke="#f1f5f9" strokeWidth="1" />
+                          <line x1="40" y1="126" x2="480" y2="126" stroke="#f1f5f9" strokeWidth="1" />
+                          <line x1="40" y1="160" x2="480" y2="160" stroke="#e2e8f0" strokeWidth="1" />
 
-                      {/* Area Fill for Groups Curve */}
-                      <defs>
-                        <linearGradient id="blueGradient" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#2563eb" stopOpacity="0.25" />
-                          <stop offset="100%" stopColor="#2563eb" stopOpacity="0.0" />
-                        </linearGradient>
-                        <linearGradient id="greenGradient" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#10b981" stopOpacity="0.2" />
-                          <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
-                        </linearGradient>
-                      </defs>
+                          <text x="32" y="29" fontSize="10" fill="#94a3b8" textAnchor="end">{maxMembers}</text>
+                          <text x="32" y="96" fontSize="10" fill="#94a3b8" textAnchor="end">{Math.round(maxMembers / 2)}</text>
+                          <text x="32" y="164" fontSize="10" fill="#94a3b8" textAnchor="end">0</text>
 
-                      <polygon
-                        points="60,125 140,115 220,90 300,90 380,55 460,55 460,160 60,160"
-                        fill="url(#blueGradient)"
-                      />
+                          <defs>
+                            <linearGradient id="blueGradient" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#2563eb" stopOpacity="0.25" />
+                              <stop offset="100%" stopColor="#2563eb" stopOpacity="0.0" />
+                            </linearGradient>
+                          </defs>
 
-                      {/* Blue Line: Groups */}
-                      <polyline
-                        fill="none"
-                        stroke="#2563eb"
-                        strokeWidth="2.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        points="60,125 140,115 220,90 300,90 380,55 460,55"
-                      />
+                          {perf.length > 1 && (
+                            <>
+                              <polygon
+                                points={`${ptsGroups.join(' ')} 460,160 60,160`}
+                                fill="url(#blueGradient)"
+                              />
+                              <polyline
+                                fill="none"
+                                stroke="#2563eb"
+                                strokeWidth="2.5"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                points={ptsGroups.join(' ')}
+                              />
+                              <polyline
+                                fill="none"
+                                stroke="#10b981"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                strokeDasharray="4 2"
+                                points={ptsMembers.join(' ')}
+                              />
+                            </>
+                          )}
 
-                      {/* Green Line: Members */}
-                      <polyline
-                        fill="none"
-                        stroke="#10b981"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeDasharray="4 2"
-                        points="60,155 140,140 220,115 300,105 380,85 460,65"
-                      />
-
-                      {/* Data Markers & Values */}
-                      {/* Jan */}
-                      <circle cx="60" cy="125" r="4" fill="#2563eb" />
-                      <text x="60" y="117" fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">1</text>
-                      <circle cx="60" cy="155" r="3" fill="#10b981" />
-                      <text x="60" y="175" fontSize="10" fill="#64748b" textAnchor="middle">Jan</text>
-
-                      {/* Feb */}
-                      <circle cx="140" cy="115" r="4" fill="#2563eb" />
-                      <text x="140" y="107" fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">1</text>
-                      <circle cx="140" cy="140" r="3" fill="#10b981" />
-                      <text x="140" y="175" fontSize="10" fill="#64748b" textAnchor="middle">Feb</text>
-
-                      {/* Mar */}
-                      <circle cx="220" cy="90" r="4" fill="#2563eb" />
-                      <text x="220" y="82" fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">2</text>
-                      <circle cx="220" cy="115" r="3" fill="#10b981" />
-                      <text x="220" y="127" fontSize="8" fill="#10b981" textAnchor="middle">75</text>
-                      <text x="220" y="175" fontSize="10" fill="#64748b" textAnchor="middle">Mar</text>
-
-                      {/* Apr */}
-                      <circle cx="300" cy="90" r="4" fill="#2563eb" />
-                      <text x="300" y="82" fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">2</text>
-                      <circle cx="300" cy="105" r="3" fill="#10b981" />
-                      <text x="300" y="175" fontSize="10" fill="#64748b" textAnchor="middle">Apr</text>
-
-                      {/* May */}
-                      <circle cx="380" cy="55" r="4" fill="#2563eb" />
-                      <text x="380" y="47" fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">3</text>
-                      <circle cx="380" cy="85" r="3" fill="#10b981" />
-                      <text x="380" y="97" fontSize="8" fill="#10b981" textAnchor="middle">120</text>
-                      <text x="380" y="175" fontSize="10" fill="#64748b" textAnchor="middle">May</text>
-
-                      {/* Jun */}
-                      <circle cx="460" cy="55" r="4" fill="#2563eb" />
-                      <text x="460" y="47" fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">3</text>
-                      <circle cx="460" cy="65" r="3" fill="#10b981" />
-                      <text x="460" y="77" fontSize="8" fill="#10b981" textAnchor="middle">147</text>
-                      <text x="460" y="175" fontSize="10" fill="#64748b" textAnchor="middle">Jun</text>
-                    </svg>
-                  </div>
+                          {perf.map((p, i) => {
+                            const x = 60 + i * xStep;
+                            const yG = 160 - (Number(p.groups || 0) / maxGroups) * 135;
+                            const yM = 160 - (Number(p.members || 0) / maxMembers) * 135;
+                            return (
+                              <g key={p.month || i}>
+                                <circle cx={x} cy={yG} r="4" fill="#2563eb" />
+                                <text x={x} y={yG - 8} fontSize="9" fill="#2563eb" textAnchor="middle" fontWeight="bold">
+                                  {p.groups}
+                                </text>
+                                <circle cx={x} cy={yM} r="3" fill="#10b981" />
+                                <text x={x} y="175" fontSize="10" fill="#64748b" textAnchor="middle">{p.month}</text>
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Right Card: Your Profile & Subscription */}
@@ -2179,6 +2220,8 @@ export function OrganizerDashboard() {
                   placeholder="Search groups..."
                   className="org-input"
                   style={{ maxWidth: '300px' }}
+                  value={groupSearch}
+                  onChange={(e) => setGroupSearch(e.target.value)}
                 />
               </div>
 
@@ -2195,7 +2238,16 @@ export function OrganizerDashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {groups.map((grp) => (
+                  {groups
+                    .filter((grp) => {
+                      const q = groupSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        (grp.name || '').toLowerCase().includes(q) ||
+                        (grp.group_purpose || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((grp) => (
                     <tr key={grp.id}>
                       <td style={{ fontWeight: 700 }}>{grp.name}</td>
                       <td style={{ color: '#64748b' }}>{grp.group_purpose || 'General Savings'}</td>
@@ -2305,17 +2357,33 @@ export function OrganizerDashboard() {
                     onChange={(e) => {
                       const g = groups.find((item) => item.id === e.target.value);
                       if (g) handleGroupSelect(g);
+                      else setSelectedGroup(null);
                     }}
                   >
+                    <option value="">
+                      {groups.length === 0 ? 'No Equb groups created yet' : '-- Select Equb Group --'}
+                    </option>
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>{g.name}</option>
                     ))}
                   </select>
-                  {!groupMembers.some((m) => (m.email === user?.email || (user?.id && String(m.user_id) === String(user.id))) && (m.roles?.some(r => String(r).toLowerCase().includes('member')) || m.roles?.includes('GROUP_MEMBER'))) && (
+                  {!selectedGroup && (
                     <button
                       type="button"
                       className="org-btn-primary"
-                      style={{ background: '#2563eb', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                      onClick={() => {
+                        setError('');
+                        setShowCreateGroupModal(true);
+                      }}
+                    >
+                      <Plus size={15} /> Create Equb Group
+                    </button>
+                  )}
+                  {(!selectedGroup || !groupMembers.some((m) => (m.email === user?.email || (user?.id && String(m.user_id) === String(user.id))) && (m.roles?.some(r => String(r).toLowerCase().includes('member')) || m.roles?.includes('GROUP_MEMBER')))) && (
+                    <button
+                      type="button"
+                      className="org-btn-primary"
+                      style={{ background: '#2563eb', display: 'flex', alignItems: 'center', gap: '0.35rem', opacity: selectedGroup ? 1 : 0.7 }}
                       onClick={handleJoinSelectedGroupAsMember}
                       title="Enroll yourself as a participating member into the rotation payout schedule and contribution obligations"
                     >
@@ -2325,8 +2393,13 @@ export function OrganizerDashboard() {
                   <button
                     type="button"
                     className="org-btn-primary"
-                    style={{ background: '#10b981', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                    style={{ background: '#10b981', display: 'flex', alignItems: 'center', gap: '0.35rem', opacity: selectedGroup ? 1 : 0.7 }}
                     onClick={() => {
+                      if (!selectedGroup) {
+                        setError('Please create or select an Equb group first before adding a member.');
+                        return;
+                      }
+                      setError('');
                       setAddMemberForm({
                         full_name: '',
                         email: '',
@@ -2343,19 +2416,66 @@ export function OrganizerDashboard() {
                   <button
                     type="button"
                     className="org-btn-secondary"
-                    onClick={() => setShowInviteModal(true)}
+                    style={{ opacity: selectedGroup ? 1 : 0.7 }}
+                    onClick={() => {
+                      if (!selectedGroup) {
+                        setError('Please create or select an Equb group first before generating an invite link.');
+                        return;
+                      }
+                      setError('');
+                      setInviteResult(null);
+                      setShowInviteModal(true);
+                    }}
                   >
                     + Invite Link
                   </button>
                   <button
                     type="button"
                     className="org-btn-secondary"
-                    onClick={() => setShowAssignTreasurerModal(true)}
+                    style={{ opacity: selectedGroup ? 1 : 0.7 }}
+                    onClick={() => {
+                      if (!selectedGroup) {
+                        setError('Please create or select an Equb group first before assigning a Treasurer.');
+                        return;
+                      }
+                      setError('');
+                      setSelectedTreasurerMemberId('');
+                      setShowAssignTreasurerModal(true);
+                    }}
                   >
                     Assign Treasurer
                   </button>
+                  {treasurerInfo?.current_treasurer && (
+                    <button
+                      type="button"
+                      className="org-btn-secondary"
+                      style={{ color: '#b91c1c' }}
+                      onClick={handleRevokeTreasurer}
+                      title={`Current Treasurer: ${treasurerInfo.current_treasurer.full_name}`}
+                    >
+                      Revoke Treasurer ({treasurerInfo.current_treasurer.full_name})
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {!selectedGroup && (
+                <div style={{ marginBottom: '1rem', padding: '1rem', background: 'rgba(59, 130, 246, 0.08)', border: '1px solid rgba(59, 130, 246, 0.3)', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+                  <div style={{ fontSize: '0.85rem' }}>
+                    <strong>No Equb Group Selected:</strong> Create your first Equb group (or select one above) to unlock <strong>Join as Member</strong>, <strong>Add Member</strong>, <strong>Invite Link</strong>, and <strong>Assign Treasurer</strong>.
+                  </div>
+                  <button
+                    type="button"
+                    className="org-btn-primary"
+                    onClick={() => {
+                      setError('');
+                      setShowCreateGroupModal(true);
+                    }}
+                  >
+                    <Plus size={15} /> Create Equb Group
+                  </button>
+                </div>
+              )}
 
               {/* Pending Requests Section */}
               {membershipRequests.length > 0 && (
@@ -2419,7 +2539,15 @@ export function OrganizerDashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {groupMembers.map((m) => (
+                  {groupMembers.length === 0 ? (
+                    <tr>
+                      <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        {selectedGroup
+                          ? `No members enrolled in ${selectedGroup.name} yet. Use "Join as Member", "+ Add Member", or "+ Invite Link" above.`
+                          : 'No Equb group selected. Create or select a group above to view and manage members.'}
+                      </td>
+                    </tr>
+                  ) : groupMembers.map((m) => (
                     <tr key={m.membership_id}>
                       <td style={{ fontWeight: 700 }}>{m.full_name}</td>
                       <td>{m.email}</td>
@@ -3247,6 +3375,7 @@ export function OrganizerDashboard() {
                         <option value="PENDING">2. Pending Resolution ({(overdueCases || []).filter(c => c.status === 'PENDING').length})</option>
                         <option value="RESOLVED_WAITING">3. Waiting Extensions (A) ({(overdueCases || []).filter(c => c.status === 'RESOLVED_WAITING').length})</option>
                         <option value="RESOLVED_AGREEMENT">4. Payment Agreements (B) ({(overdueCases || []).filter(c => c.status === 'RESOLVED_AGREEMENT').length})</option>
+                        <option value="RESOLVED_REVIEW">5. Membership Reviews (C) ({(overdueCases || []).filter(c => c.status === 'RESOLVED_REVIEW').length})</option>
                       </select>
                     </div>
                   </div>
@@ -3376,14 +3505,14 @@ export function OrganizerDashboard() {
                           <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{c.member_email}</div>
                         </td>
                         <td style={{ fontWeight: 800, color: '#dc2626' }}>
-                          ETB {Number(c.amount_overdue || 0).toLocaleString()}
+                          ETB {Number(c.outstanding_amount ?? c.amount_overdue ?? 0).toLocaleString()}
                         </td>
                         <td>
                           <div>{c.original_deadline}</div>
                           <div style={{ fontSize: '0.72rem', color: '#64748b' }}>{c.days_overdue || 0} days overdue</div>
                         </td>
                         <td>
-                          {c.grace_period_expired ? (
+                          {(c.grace_period_expired ?? (c.is_grace_period_active === false)) ? (
                             <span className="org-badge org-badge-red">Grace Expired</span>
                           ) : (
                             <span className="org-badge org-badge-orange">Within Grace Period</span>
@@ -4015,6 +4144,45 @@ export function OrganizerDashboard() {
                   </div>
                 </div>
               </div>
+
+              {/* Group & Payment Destination Verification Breakdown */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem', marginTop: '1.25rem' }}>
+                <div style={{ padding: '1.25rem', background: '#f8fafc', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                  <h3 style={{ fontSize: '0.95rem', fontWeight: 700, marginBottom: '0.65rem' }}>3. Equb Group Verifications</h3>
+                  {(verificationData?.equb_groups || []).length === 0 ? (
+                    <div style={{ fontSize: '0.8rem', color: '#64748b' }}>No Equb groups registered yet.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                      {verificationData.equb_groups.map((eg) => (
+                        <div key={eg.group_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', background: '#fff', padding: '0.45rem 0.65rem', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+                          <span><strong>{eg.group_name}</strong></span>
+                          <span className={`org-badge ${eg.verification_status === 'VERIFIED' ? 'org-badge-green' : eg.verification_status === 'REJECTED' ? 'org-badge-red' : 'org-badge-orange'}`}>
+                            {eg.verification_status}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ padding: '1.25rem', background: '#f8fafc', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                  <h3 style={{ fontSize: '0.95rem', fontWeight: 700, marginBottom: '0.65rem' }}>4. Payment Destination Accounts</h3>
+                  {(verificationData?.payment_destinations || []).length === 0 ? (
+                    <div style={{ fontSize: '0.8rem', color: '#64748b' }}>No bank or mobile money destinations configured yet.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                      {verificationData.payment_destinations.map((pd) => (
+                        <div key={pd.destination_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', background: '#fff', padding: '0.45rem 0.65rem', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+                          <span><strong>{pd.provider_or_bank}</strong> ({pd.group_name})</span>
+                          <span className={`org-badge ${pd.is_verified ? 'org-badge-green' : 'org-badge-orange'}`}>
+                            {pd.is_verified ? 'VERIFIED' : 'PENDING'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -4290,18 +4458,24 @@ export function OrganizerDashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(supportTickets.length > 0 ? supportTickets : [
-                    { id: '1', subject: 'Question regarding CBE Birr bulk payout integration', category: 'TECHNICAL', status: 'OPEN', created_at: new Date().toISOString() }
-                  ]).map((tk) => (
-                    <tr key={tk.id}>
-                      <td style={{ fontWeight: 700 }}>{tk.subject}</td>
-                      <td>{tk.category}</td>
-                      <td>
-                        <span className="org-badge org-badge-orange">{tk.status}</span>
+                  {supportTickets.length === 0 ? (
+                    <tr>
+                      <td colSpan="4" style={{ textAlign: 'center', padding: '1.5rem', color: '#64748b' }}>
+                        No support tickets submitted yet. Click "+ Submit Support Ticket" if you need assistance.
                       </td>
-                      <td>{new Date(tk.created_at).toLocaleDateString()}</td>
                     </tr>
-                  ))}
+                  ) : (
+                    supportTickets.map((tk) => (
+                      <tr key={tk.id}>
+                        <td style={{ fontWeight: 700 }}>{tk.subject}</td>
+                        <td>{tk.category}</td>
+                        <td>
+                          <span className={`org-badge ${tk.status === 'RESOLVED' ? 'org-badge-green' : 'org-badge-orange'}`}>{tk.status}</span>
+                        </td>
+                        <td>{new Date(tk.created_at).toLocaleDateString()}</td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -4479,6 +4653,11 @@ export function OrganizerDashboard() {
             </div>
             <form onSubmit={handleInviteMember}>
               <div className="org-modal-body">
+                {error && (
+                  <div style={{ padding: '0.65rem 0.85rem', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '6px', marginBottom: '0.85rem', fontSize: '0.82rem' }}>
+                    {error}
+                  </div>
+                )}
                 <div className="org-form-group">
                   <label className="org-label">Prospective Member Email *</label>
                   <input
@@ -4492,11 +4671,24 @@ export function OrganizerDashboard() {
                 </div>
                 {inviteResult && (
                   <div style={{ padding: '0.75rem', background: '#eff6ff', borderRadius: '8px', border: '1px solid #bfdbfe', fontSize: '0.82rem' }}>
-                    <div style={{ fontWeight: 700, color: '#1d4ed8', marginBottom: '0.25rem' }}>
-                      Secure Invitation Link Generated:
+                    <div style={{ fontWeight: 700, color: '#1d4ed8', marginBottom: '0.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>Secure Invitation Link Generated:</span>
+                      <button
+                        type="button"
+                        className="org-btn-secondary"
+                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.75rem' }}
+                        onClick={() => {
+                          const fullUrl = `${window.location.origin}${inviteResult.invite_url || `/join?token=${inviteResult.token}`}`;
+                          navigator.clipboard?.writeText(fullUrl);
+                          setSuccessMsg('Invitation link copied to clipboard!');
+                          setTimeout(() => setSuccessMsg(''), 2500);
+                        }}
+                      >
+                        Copy Link
+                      </button>
                     </div>
-                    <code style={{ wordBreak: 'break-all', display: 'block', background: '#ffffff', padding: '0.4rem', borderRadius: '4px' }}>
-                      {window.location.origin}{inviteResult.invite_url}
+                    <code style={{ wordBreak: 'break-all', display: 'block', background: '#ffffff', color: '#1e293b', padding: '0.4rem', borderRadius: '4px' }}>
+                      {window.location.origin}{inviteResult.invite_url || `/join?token=${inviteResult.token}`}
                     </code>
                   </div>
                 )}
@@ -4527,24 +4719,35 @@ export function OrganizerDashboard() {
               </button>
             </div>
             <div className="org-modal-body">
+              {error && (
+                <div style={{ padding: '0.65rem 0.85rem', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '6px', marginBottom: '0.85rem', fontSize: '0.82rem' }}>
+                  {error}
+                </div>
+              )}
               <p style={{ fontSize: '0.82rem', color: '#64748b' }}>
                 Select an active group member to serve as the group's Treasurer for cash recording and bank reconciliation.
               </p>
-              <div className="org-form-group">
-                <label className="org-label">Eligible Member</label>
-                <select
-                  className="org-select"
-                  value={selectedTreasurerMemberId}
-                  onChange={(e) => setSelectedTreasurerMemberId(e.target.value)}
-                >
-                  <option value="">-- Choose Eligible Member --</option>
-                  {(treasurerInfo?.eligible_members || groupMembers).map((m) => (
-                    <option key={m.membership_id} value={m.membership_id}>
-                      {m.full_name} ({m.email})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {(treasurerInfo?.eligible_members || groupMembers).length === 0 ? (
+                <div style={{ padding: '0.85rem', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', color: '#92400e', fontSize: '0.82rem' }}>
+                  No eligible active members are in {selectedGroup?.name || 'this group'} yet. Add or enroll at least one active member before assigning a Treasurer.
+                </div>
+              ) : (
+                <div className="org-form-group">
+                  <label className="org-label">Eligible Member</label>
+                  <select
+                    className="org-select"
+                    value={selectedTreasurerMemberId}
+                    onChange={(e) => setSelectedTreasurerMemberId(e.target.value)}
+                  >
+                    <option value="">-- Choose Eligible Member --</option>
+                    {(treasurerInfo?.eligible_members || groupMembers).map((m) => (
+                      <option key={m.membership_id} value={m.membership_id}>
+                        {m.full_name} ({m.email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
             <div className="org-modal-footer">
               <button type="button" className="org-btn-secondary" onClick={() => setShowAssignTreasurerModal(false)}>
@@ -4581,9 +4784,12 @@ export function OrganizerDashboard() {
                     onChange={(e) => setPayoutForm({ ...payoutForm, recipient_membership_id: e.target.value })}
                   >
                     <option value="">-- Choose Recipient --</option>
-                    {groupMembers.map((m) => (
+                    {(groupPayoutsData?.eligible_upcoming_recipients?.length > 0
+                      ? groupPayoutsData.eligible_upcoming_recipients
+                      : groupMembers
+                    ).map((m) => (
                       <option key={m.membership_id} value={m.membership_id}>
-                        {m.full_name} (#{m.payout_order_index})
+                        {m.full_name} (#{m.payout_order_index || '—'})
                       </option>
                     ))}
                   </select>
@@ -4888,6 +5094,11 @@ export function OrganizerDashboard() {
             ) : (
               <form onSubmit={handleAddMember}>
                 <div className="org-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                  {error && (
+                    <div style={{ padding: '0.65rem 0.85rem', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '6px', fontSize: '0.82rem' }}>
+                      {error}
+                    </div>
+                  )}
                   {!groupMembers.some((m) => (m.email === user?.email || (user?.id && String(m.user_id) === String(user.id))) && (m.roles?.some(r => String(r).toLowerCase().includes('member')) || m.roles?.includes('GROUP_MEMBER'))) && (
                     <div style={{ padding: '0.85rem', background: '#eff6ff', borderRadius: '8px', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
                       <div>
@@ -5539,7 +5750,7 @@ export function OrganizerDashboard() {
                     </div>
                   </div>
                   <div style={{ fontSize: '1.25rem', fontWeight: 800, color: '#dc2626' }}>
-                    ETB {Number(selectedOverdueCase.amount_overdue || 0).toLocaleString()}
+                    ETB {Number(selectedOverdueCase.outstanding_amount ?? selectedOverdueCase.amount_overdue ?? 0).toLocaleString()}
                   </div>
                 </div>
 
@@ -5688,7 +5899,7 @@ export function OrganizerDashboard() {
                     <div style={{ background: '#ffffff', padding: '0.75rem', borderRadius: '6px', border: '1px solid #e2e8f0', marginBottom: '0.75rem', fontSize: '0.82rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
                         <span style={{ color: '#64748b' }}>Outstanding Balance:</span>
-                        <strong style={{ color: '#dc2626' }}>ETB {Number(selectedOverdueCase.amount_overdue || 0).toLocaleString()}</strong>
+                        <strong style={{ color: '#dc2626' }}>ETB {Number(selectedOverdueCase.outstanding_amount ?? selectedOverdueCase.amount_overdue ?? 0).toLocaleString()}</strong>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
                         <span style={{ color: '#64748b' }}>Financial Audit:</span>

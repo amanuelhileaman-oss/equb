@@ -164,13 +164,26 @@ class TestMasterOrganizerGovernanceSuite(APITestCase):
         )
 
         self.client.force_authenticate(user=org_user)
-        # Pay subscription
-        pay_res = self.client.post("/api/v1/organizer/subscription/pay/", {
+        # Legacy manual payment_reference without Chapa verification must NOT unlock gate
+        bypass_res = self.client.post("/api/v1/organizer/subscription/pay/", {
+            "plan_id": str(self.growth_plan.id),
             "provider": "TELEBIRR",
             "payment_reference": "TLB-REC-2026-7788"
         }, format="json")
+        self.assertEqual(bypass_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(bypass_res.data.get("gate_unlocked", False))
+        self.assertTrue(bypass_res.data.get("tx_ref", "").startswith("SUB-ORG-"))
+
+        prof.refresh_from_db()
+        self.assertEqual(prof.payment_status, OrganizerProfile.PaymentStatus.PAYMENT_REQUIRED)
+
+        # Verify Chapa sandbox payment -> gate unlocks
+        pay_res = self.client.post("/api/v1/organizer/subscription/pay/", {
+            "action": "verify",
+            "tx_ref": bypass_res.data["tx_ref"]
+        }, format="json")
         self.assertEqual(pay_res.status_code, status.HTTP_200_OK)
-        self.assertTrue(pay_res.data.get("success"))
+        self.assertEqual(pay_res.data.get("status"), "CONFIRMED")
         self.assertTrue(pay_res.data.get("gate_unlocked"))
 
         prof.refresh_from_db()

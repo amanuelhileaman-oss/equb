@@ -77,7 +77,8 @@ from apps.notifications.views import (
     NotificationListView, NotificationMarkReadView, NotificationMarkAllReadView
 )
 from apps.notifications.chat_views import (
-    ChatContactsView, ChatMessagesView
+    ChatContactsView, ChatMessagesView, ChatMessageDetailView,
+    ChatMessageForwardView, ChatMessageBulkDeleteView, ChatMessagePinView
 )
 from apps.groups.lottery_views import (
     OrganizerGroupLotteryView, OrganizerTriggerLotteryDrawView,
@@ -274,6 +275,10 @@ urlpatterns = [
     # Bidirectional Real-time Chat System
     path('chat/contacts/', ChatContactsView.as_view(), name='chat-contacts'),
     path('chat/messages/', ChatMessagesView.as_view(), name='chat-messages'),
+    path('chat/messages/bulk-delete/', ChatMessageBulkDeleteView.as_view(), name='chat-message-bulk-delete'),
+    path('chat/messages/<uuid:message_id>/', ChatMessageDetailView.as_view(), name='chat-message-detail'),
+    path('chat/messages/<uuid:message_id>/forward/', ChatMessageForwardView.as_view(), name='chat-message-forward'),
+    path('chat/messages/<uuid:message_id>/pin/', ChatMessagePinView.as_view(), name='chat-message-pin'),
 
     # CSV Financial & Obligation Exports
     path('groups/<uuid:group_id>/export/ledger/', GroupLedgerExportCSVView.as_view(), name='group-ledger-export'),
