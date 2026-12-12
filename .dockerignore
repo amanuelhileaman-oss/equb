@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+.env
+.env.*
+.postgres_db
+.postgres_sockets
+frontend/node_modules
+frontend/dist
+**/__pycache__
+*.pyc
+*.sqlite3
+private_media
+backend/equb_core/settings.py.before-aletcloud-backup

@@ -536,6 +536,9 @@ class MemberInvitationsView(views.APIView):
         if not invitation:
             raise NotFound("Invitation not found.")
 
+        if invitation.invited_email.strip().lower() != user.email.strip().lower():
+            raise PermissionDenied("This invitation was issued to a different email address.")
+
         if invitation.status != GroupInvitation.InvitationStatus.PENDING or invitation.expires_at < timezone.now():
             raise ValidationError("This invitation has expired or has already been processed.")
 
