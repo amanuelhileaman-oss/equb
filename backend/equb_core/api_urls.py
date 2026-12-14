@@ -43,7 +43,8 @@ from apps.audit_app.views import (
     AdminDisputesListView, AdminDisputeActionView,
     AdminAuditLogsView, AdminAuditLogsExportCSVView,
     AdminAnnouncementsView, AdminAnnouncementActionView,
-    PlatformSettingsView, AdminSystemHealthView
+    PlatformSettingsView, AdminSystemHealthView,
+    PublicSocialMediaListView, AdminSocialMediaListCreateView, AdminSocialMediaDetailView
 )
 from apps.common.dashboard_views import (
     OrganizerDashboardView, TreasurerDashboardView, MemberDashboardView
@@ -147,6 +148,9 @@ urlpatterns = [
     path('admin/announcements/<uuid:announcement_id>/publish/', AdminAnnouncementActionView.as_view(), name='admin-announcement-publish'),
     path('admin/settings/', PlatformSettingsView.as_view(), name='admin-settings'),
     path('admin/system-health/', AdminSystemHealthView.as_view(), name='admin-system-health'),
+    path('admin/social-media/', AdminSocialMediaListCreateView.as_view(), name='admin-social-media'),
+    path('admin/social-media/<uuid:link_id>/', AdminSocialMediaDetailView.as_view(), name='admin-social-media-detail'),
+    path('public/social-media/', PublicSocialMediaListView.as_view(), name='public-social-media'),
 
     # Dedicated Organizer Dashboard & 10 Modules Endpoints
     path('organizer/dashboard/', OrganizerDashboardView.as_view(), name='organizer-dashboard'),

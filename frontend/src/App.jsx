@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { Sidebar } from './components/Sidebar';
 import { AuthView } from './components/AuthView';
+import { LandingView } from './components/LandingView';
 import { SuperAdminDashboard } from './interfaces/SuperAdminDashboard';
 import { OrganizerDashboard } from './interfaces/OrganizerDashboard';
 import { TreasurerDashboard } from './interfaces/TreasurerDashboard';
@@ -20,6 +21,7 @@ function AppContent() {
   const { user, loading, currentInterface } = useAuth();
   const { t } = useLanguage();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [showSignIn, setShowSignIn] = useState(false);
 
   if (loading) {
     return (
@@ -48,7 +50,10 @@ function AppContent() {
   }
 
   if (!user) {
-    return <AuthView />;
+    if (!showSignIn) {
+      return <LandingView onGetStarted={() => setShowSignIn(true)} />;
+    }
+    return <AuthView onBack={() => setShowSignIn(false)} />;
   }
 
   const getPortalTitle = () => {

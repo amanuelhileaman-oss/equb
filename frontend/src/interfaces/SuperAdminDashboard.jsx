@@ -8,6 +8,14 @@ import { NotificationCenter } from '../components/NotificationCenter';
 import { ToastNotification } from '../components/ToastNotification';
 import { ChatWidget } from '../components/ChatWidget';
 import { processAvatarImage } from '../utils/imageHelper';
+import {
+  SOCIAL_PLATFORM_PRESETS,
+  STANDARD_SOCIAL_PRESETS,
+  CUSTOM_COLOR_SWATCHES,
+  getSocialPlatformPreset,
+  previewSocialUrl
+} from '../utils/socialMedia';
+import { SocialMediaIconBadge, CUSTOM_ICON_OPTIONS } from '../components/SocialMediaIcon';
 import './SuperAdminDashboard.css';
 
 import {
@@ -62,7 +70,9 @@ import {
   HardDrive,
   Sliders,
   Power,
-  Menu
+  Menu,
+  Share2,
+  ExternalLink
 } from 'lucide-react';
 
 export function SuperAdminDashboard() {
@@ -131,6 +141,25 @@ export function SuperAdminDashboard() {
   const [disputes, setDisputes] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [announcements, setAnnouncements] = useState([]);
+  const [socialMediaLinks, setSocialMediaLinks] = useState([]);
+  const [socialMediaSearch, setSocialMediaSearch] = useState('');
+  const [socialMediaModalOpen, setSocialMediaModalOpen] = useState(false);
+  const [socialMediaEditing, setSocialMediaEditing] = useState(null);
+  const [socialMediaSaving, setSocialMediaSaving] = useState(false);
+  const [socialMediaError, setSocialMediaError] = useState('');
+  const [socialMediaDeleteTarget, setSocialMediaDeleteTarget] = useState(null);
+  const [socialMediaDeleting, setSocialMediaDeleting] = useState(false);
+  const [socialMediaForm, setSocialMediaForm] = useState({
+    platform: 'TELEGRAM',
+    name: 'Telegram',
+    short_code: 'tg',
+    brand_color: '',
+    icon_key: 'chat',
+    icon_image: '',
+    username_or_url: '',
+    display_order: 0,
+    is_active: true
+  });
   const [platformSettings, setPlatformSettings] = useState([]);
   const [systemHealth, setSystemHealth] = useState(null);
   const [settingsSaving, setSettingsSaving] = useState(false);
@@ -303,19 +332,6 @@ export function SuperAdminDashboard() {
     selectedPermissions: []
   });
 
-  const [mfaModal, setMfaModal] = useState({
-    isOpen: false,
-    step: 'STATUS', // 'STATUS' | 'SETUP' | 'VERIFY' | 'DISABLE'
-    secret: '',
-    uri: '',
-    code: '',
-    password: '',
-    loading: false,
-    error: '',
-    message: ''
-  });
-  const [copiedSecret, setCopiedSecret] = useState(false);
-
   // Self Profile Management Modal State
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [profileForm, setProfileForm] = useState({
@@ -397,6 +413,9 @@ export function SuperAdminDashboard() {
       } else if (tab === 'announcements') {
         const data = await api.getAdminAnnouncements();
         setAnnouncements(data);
+      } else if (tab === 'social-media') {
+        const data = await api.getAdminSocialMedia();
+        setSocialMediaLinks(Array.isArray(data) ? data : []);
       } else if (tab === 'settings') {
         const data = await api.getPlatformSettings();
         const settingsList = Array.isArray(data) ? data : (data.settings || []);
@@ -614,6 +633,167 @@ export function SuperAdminDashboard() {
     }
   };
 
+  // Social Media CRUD Handlers
+  const handleOpenCreateSocialMedia = () => {
+    const usedPlatforms = new Set(socialMediaLinks.map((item) => item.platform));
+    const nextPreset = STANDARD_SOCIAL_PRESETS.find((p) => !usedPlatforms.has(p.key)) || STANDARD_SOCIAL_PRESETS[5];
+    setSocialMediaEditing(null);
+    setSocialMediaError('');
+    setSocialMediaForm({
+      platform: nextPreset.key,
+      name: nextPreset.name,
+      short_code: nextPreset.short_code,
+      brand_color: '',
+      icon_key: 'chat',
+      icon_image: '',
+      username_or_url: '',
+      display_order: socialMediaLinks.length + 1,
+      is_active: true
+    });
+    setSocialMediaModalOpen(true);
+  };
+
+  const handleOpenAddOtherSocialMedia = () => {
+    setSocialMediaEditing(null);
+    setSocialMediaError('');
+    setSocialMediaForm({
+      platform: 'CUSTOM',
+      name: '',
+      short_code: 'sm',
+      brand_color: '#5865F2',
+      icon_key: 'chat',
+      icon_image: '',
+      username_or_url: '',
+      display_order: socialMediaLinks.length + 1,
+      is_active: true
+    });
+    setSocialMediaModalOpen(true);
+  };
+
+  const handleOpenEditSocialMedia = (item) => {
+    setSocialMediaEditing(item);
+    setSocialMediaError('');
+    setSocialMediaForm({
+      platform: item.platform || 'TELEGRAM',
+      name: item.name || '',
+      short_code: item.short_code || '',
+      brand_color: item.brand_color || (item.platform === 'CUSTOM' ? '#5865F2' : ''),
+      icon_key: item.icon_key || 'chat',
+      icon_image: item.icon_image || '',
+      username_or_url: item.username_or_url || '',
+      display_order: item.display_order ?? 0,
+      is_active: Boolean(item.is_active)
+    });
+    setSocialMediaModalOpen(true);
+  };
+
+  const handleSocialPlatformChange = (platformKey) => {
+    const prevPreset = getSocialPlatformPreset(socialMediaForm.platform);
+    const nextPreset = getSocialPlatformPreset(platformKey);
+    const isCustom = platformKey === 'CUSTOM';
+    setSocialMediaForm((prev) => ({
+      ...prev,
+      platform: platformKey,
+      name: isCustom
+        ? (prev.platform === 'CUSTOM' ? prev.name : '')
+        : (!prev.name || prev.name === prevPreset.name ? nextPreset.name : prev.name),
+      short_code: !prev.short_code || prev.short_code === prevPreset.short_code ? nextPreset.short_code : prev.short_code,
+      brand_color: isCustom ? (prev.brand_color || '#5865F2') : '',
+      icon_key: isCustom ? (prev.icon_key || 'chat') : 'chat',
+      icon_image: isCustom ? prev.icon_image : ''
+    }));
+  };
+
+  const handleSocialCustomIconUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.type === 'image/svg+xml') {
+      setSocialMediaError('Please upload a PNG, JPG, or WebP icon image (or pick one of the built-in symbols).');
+      return;
+    }
+    processAvatarImage(
+      file,
+      (dataUrl) => setSocialMediaForm((prev) => ({ ...prev, icon_image: dataUrl })),
+      (err) => setSocialMediaError(err)
+    );
+  };
+
+  const handleSaveSocialMedia = async (e) => {
+    e.preventDefault();
+    const isCustom = socialMediaForm.platform === 'CUSTOM';
+    if (isCustom && !socialMediaForm.name.trim()) {
+      setSocialMediaError('Please enter the social media name.');
+      return;
+    }
+    if (!socialMediaForm.username_or_url.trim()) {
+      setSocialMediaError('Please enter a social media username or full URL.');
+      return;
+    }
+    if (isCustom && !previewSocialUrl('CUSTOM', socialMediaForm.username_or_url)) {
+      setSocialMediaError('For Other social media, enter a full URL or domain link (e.g. https://discord.gg/equb or snapchat.com/add/equb).');
+      return;
+    }
+    setSocialMediaSaving(true);
+    setSocialMediaError('');
+    try {
+      const autoShortCode = isCustom
+        ? (socialMediaForm.name.trim().slice(0, 2).toLowerCase() || 'sm')
+        : ((socialMediaForm.short_code || '').trim() || getSocialPlatformPreset(socialMediaForm.platform).short_code);
+
+      const payload = {
+        platform: socialMediaForm.platform,
+        name: (socialMediaForm.name || '').trim() || getSocialPlatformPreset(socialMediaForm.platform).name,
+        short_code: autoShortCode,
+        brand_color: isCustom ? (socialMediaForm.brand_color || '#5865F2') : (socialMediaForm.brand_color || ''),
+        icon_key: isCustom ? (socialMediaForm.icon_key || 'chat') : '',
+        icon_image: isCustom ? (socialMediaForm.icon_image || '') : '',
+        username_or_url: socialMediaForm.username_or_url.trim(),
+        display_order: Number(socialMediaForm.display_order) || 0,
+        is_active: Boolean(socialMediaForm.is_active)
+      };
+
+      if (socialMediaEditing) {
+        await api.updateAdminSocialMedia(socialMediaEditing.id, payload);
+        setSuccessMessage(`${payload.name} social channel updated.`);
+      } else {
+        await api.createAdminSocialMedia(payload);
+        setSuccessMessage(`${payload.name} social channel created and published.`);
+      }
+      setSocialMediaModalOpen(false);
+      setSocialMediaEditing(null);
+      await loadActiveTabData('social-media');
+    } catch (err) {
+      setSocialMediaError(err.message || 'Failed to save social media channel.');
+    } finally {
+      setSocialMediaSaving(false);
+    }
+  };
+
+  const handleToggleSocialMediaActive = async (item) => {
+    try {
+      await api.updateAdminSocialMedia(item.id, { is_active: !item.is_active });
+      setSuccessMessage(`${item.name} is now ${!item.is_active ? 'visible' : 'hidden'} to users.`);
+      await loadActiveTabData('social-media');
+    } catch (err) {
+      alert(err.message || 'Failed to update social media visibility.');
+    }
+  };
+
+  const handleConfirmDeleteSocialMedia = async () => {
+    if (!socialMediaDeleteTarget) return;
+    setSocialMediaDeleting(true);
+    try {
+      await api.deleteAdminSocialMedia(socialMediaDeleteTarget.id);
+      setSuccessMessage(`${socialMediaDeleteTarget.name} social channel deleted.`);
+      setSocialMediaDeleteTarget(null);
+      await loadActiveTabData('social-media');
+    } catch (err) {
+      alert(err.message || 'Failed to delete social media channel.');
+    } finally {
+      setSocialMediaDeleting(false);
+    }
+  };
+
   const handleSaveSettings = async (sectionKey = null) => {
     setSettingsSaving(true);
     try {
@@ -727,64 +907,6 @@ export function SuperAdminDashboard() {
       setProfileError(err.message || 'Failed to update profile.');
     } finally {
       setProfileLoading(false);
-    }
-  };
-
-  // MFA Flow handlers
-  const handleOpenMfaModal = () => {
-    setProfileDropdownOpen(false);
-    setMfaModal({
-      isOpen: true,
-      step: user?.mfa_enabled ? 'STATUS' : 'SETUP',
-      secret: '',
-      uri: '',
-      code: '',
-      password: '',
-      loading: false,
-      error: '',
-      message: ''
-    });
-  };
-
-  const handleStartMfaSetup = async () => {
-    setMfaModal(prev => ({ ...prev, loading: true, error: '' }));
-    try {
-      const res = await api.mfaSetup();
-      setMfaModal(prev => ({
-        ...prev,
-        step: 'VERIFY',
-        secret: res.secret,
-        uri: res.uri,
-        loading: false
-      }));
-    } catch (err) {
-      setMfaModal(prev => ({ ...prev, loading: false, error: err.message }));
-    }
-  };
-
-  const handleVerifyMfa = async (e) => {
-    e.preventDefault();
-    setMfaModal(prev => ({ ...prev, loading: true, error: '' }));
-    try {
-      const res = await api.mfaVerify(mfaModal.code, mfaModal.secret);
-      setSuccessMessage(res.message);
-      setMfaModal(prev => ({ ...prev, isOpen: false, loading: false }));
-      if (user) user.mfa_enabled = true;
-    } catch (err) {
-      setMfaModal(prev => ({ ...prev, loading: false, error: err.message }));
-    }
-  };
-
-  const handleDisableMfa = async (e) => {
-    e.preventDefault();
-    setMfaModal(prev => ({ ...prev, loading: true, error: '' }));
-    try {
-      const res = await api.mfaDisable(mfaModal.password, mfaModal.code);
-      setSuccessMessage(res.message);
-      setMfaModal(prev => ({ ...prev, isOpen: false, loading: false }));
-      if (user) user.mfa_enabled = false;
-    } catch (err) {
-      setMfaModal(prev => ({ ...prev, loading: false, error: err.message }));
     }
   };
 
@@ -919,6 +1041,7 @@ export function SuperAdminDashboard() {
     { key: 'disputes', label: t('navDisputes') || 'Disputes & Complaints', icon: <AlertCircle size={18} />, badge: overviewData?.badges?.disputes || 0 },
     { key: 'audit', label: t('navAuditLogs') || 'Audit Logs', icon: <Clock size={18} /> },
     { key: 'announcements', label: t('navAnnouncements') || 'Notifications & Announcements', icon: <Bell size={18} /> },
+    { key: 'social-media', label: t('navSocialMedia') || 'Social Media', icon: <Share2 size={18} /> },
     { key: 'settings', label: t('navPlatformSettings') || 'Platform Settings', icon: <Settings size={18} /> },
     { key: 'health', label: t('navSystemHealth') || 'System Health', icon: <Activity size={18} /> },
   ];
@@ -1039,6 +1162,17 @@ export function SuperAdminDashboard() {
         a.content?.toLowerCase().includes(announcementSearch.toLowerCase());
     });
   }, [announcements, announcementSearch]);
+
+  const filteredSocialMedia = useMemo(() => {
+    const q = socialMediaSearch.trim().toLowerCase();
+    if (!q) return socialMediaLinks;
+    return socialMediaLinks.filter((item) => (
+      item.name?.toLowerCase().includes(q) ||
+      item.platform?.toLowerCase().includes(q) ||
+      item.username_or_url?.toLowerCase().includes(q) ||
+      item.resolved_url?.toLowerCase().includes(q)
+    ));
+  }, [socialMediaLinks, socialMediaSearch]);
 
   // Dynamic Chart Helpers
   const growthTrends = overviewData?.growth_trends || [];
@@ -1209,13 +1343,6 @@ export function SuperAdminDashboard() {
                     onClick={handleOpenProfileModal}
                   >
                     <User size={15} color="#059669" /> My Profile
-                  </button>
-                  <button
-                    type="button"
-                    className="admin-dropdown-item"
-                    onClick={handleOpenMfaModal}
-                  >
-                    <Lock size={15} color="#2563eb" /> {t('mfaTitle') || 'Two-Factor Authentication (MFA)'}
                   </button>
                   <button
                     type="button"
@@ -4167,6 +4294,197 @@ export function SuperAdminDashboard() {
             </div>
           )}
 
+          {/* ================================================================ */}
+          {/* TAB 15: SOCIAL MEDIA MANAGEMENT                                   */}
+          {/* ================================================================ */}
+          {activeTab === 'social-media' && (
+            <div>
+              <div className="admin-overview-header">
+                <div>
+                  <h1 className="admin-title-h1">{t('navSocialMedia') || 'Social Media Channels'}</h1>
+                  <p className="admin-subtitle">
+                    Create, update, or remove Super Admin social media links (username or URL). Active channels appear on the public welcome page so users can message you directly.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={handleOpenCreateSocialMedia}
+                  >
+                    <Plus size={15} /> Create Social Media
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleOpenAddOtherSocialMedia}
+                  >
+                    <Plus size={15} /> Add Other
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Landing Footer Preview */}
+              <div className="admin-chart-card" style={{ marginBottom: '1.25rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+                  <div>
+                    <strong style={{ fontSize: '0.95rem', color: 'var(--admin-text-primary)' }}>Landing Page Footer Preview</strong>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--admin-text-muted)' }}>
+                      Active channels appear in the green footer bar so visitors and users can click to converse with Super Admin.
+                    </div>
+                  </div>
+                  <span className="admin-badge admin-badge-green">
+                    {socialMediaLinks.filter(s => s.is_active).length} Active Channel{socialMediaLinks.filter(s => s.is_active).length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div style={{
+                  background: 'linear-gradient(135deg, #0b5d33 0%, #108548 100%)',
+                  borderRadius: '10px',
+                  padding: '1rem 1.25rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '0.6rem',
+                  flexWrap: 'wrap',
+                  minHeight: '56px'
+                }}>
+                  {socialMediaLinks.filter(s => s.is_active).length > 0 ? (
+                    socialMediaLinks.filter(s => s.is_active).map((item) => (
+                      <a
+                        key={item.id}
+                        href={item.resolved_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`${item.name}: ${item.resolved_url}`}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: '9999px',
+                          textDecoration: 'none'
+                        }}
+                      >
+                        <SocialMediaIconBadge
+                          platform={item.platform}
+                          brandColor={item.brand_color}
+                          iconKey={item.icon_key}
+                          iconImage={item.icon_image}
+                          size={34}
+                          withBorder
+                        />
+                      </a>
+                    ))
+                  ) : (
+                    <span style={{ color: 'rgba(255, 255, 255, 0.85)', fontSize: '0.82rem' }}>
+                      No active social media channels yet. Click &ldquo;Create Social Media&rdquo; to add one.
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="admin-table-container">
+                <div className="admin-table-toolbar">
+                  <div className="admin-table-filters" style={{ width: '100%', justifyContent: 'space-between' }}>
+                    <div style={{ position: 'relative', flex: '1', maxWidth: '340px' }}>
+                      <Search size={15} style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
+                      <input
+                        type="text"
+                        className="form-input"
+                        style={{ paddingLeft: '2.2rem' }}
+                        placeholder="Search by platform, name, or username/URL..."
+                        value={socialMediaSearch}
+                        onChange={(e) => setSocialMediaSearch(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <table className="admin-data-table">
+                  <thead>
+                    <tr>
+                      <th>Icon</th>
+                      <th>Platform & Name</th>
+                      <th>Username / URL</th>
+                      <th>Order</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredSocialMedia.map((item) => (
+                      <tr key={item.id}>
+                        <td>
+                          <SocialMediaIconBadge
+                            platform={item.platform}
+                            brandColor={item.brand_color}
+                            iconKey={item.icon_key}
+                            iconImage={item.icon_image}
+                            size={32}
+                          />
+                        </td>
+                        <td>
+                          <strong>{item.name}</strong>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--admin-text-muted)' }}>{item.platform}</div>
+                        </td>
+                        <td>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 600 }}>{item.username_or_url}</div>
+                          <a
+                            href={item.resolved_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{ fontSize: '0.74rem', color: '#2563eb', display: 'inline-flex', alignItems: 'center', gap: '0.25rem', textDecoration: 'none' }}
+                          >
+                            <span>{item.resolved_url}</span>
+                            <ExternalLink size={11} />
+                          </a>
+                        </td>
+                        <td>{item.display_order}</td>
+                        <td>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSocialMediaActive(item)}
+                            className={`admin-badge ${item.is_active ? 'admin-badge-green' : 'admin-badge-gray'}`}
+                            style={{ border: 'none', cursor: 'pointer' }}
+                            title="Click to toggle visibility on landing page"
+                          >
+                            {item.is_active ? 'ACTIVE' : 'HIDDEN'}
+                          </button>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem' }}
+                              onClick={() => handleOpenEditSocialMedia(item)}
+                            >
+                              <Edit size={13} /> Update
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem', color: '#dc2626', borderColor: '#fecaca' }}
+                              onClick={() => setSocialMediaDeleteTarget(item)}
+                            >
+                              <Trash2 size={13} /> Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {filteredSocialMedia.length === 0 && (
+                      <tr>
+                        <td colSpan="6" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
+                          No social media channels configured yet. Click &ldquo;Create Social Media&rdquo; to add one.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
         </main>
 
       </div>
@@ -4855,148 +5173,6 @@ export function SuperAdminDashboard() {
         </div>
       )}
 
-      {/* Two-Factor Authentication (MFA / TOTP) Modal */}
-      {mfaModal.isOpen && (
-        <div className="admin-modal-backdrop" onClick={() => setMfaModal({ ...mfaModal, isOpen: false })}>
-          <div className="admin-modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="admin-modal-header">
-              <strong style={{ fontSize: '1rem', color: '#0f172a' }}>{t('mfaTitle') || 'Two-Factor Authentication (MFA)'}</strong>
-              <button type="button" onClick={() => setMfaModal({ ...mfaModal, isOpen: false })} style={{ background: 'transparent', border: 'none', cursor: 'pointer' }}>
-                <X size={18} />
-              </button>
-            </div>
-
-            {mfaModal.error && (
-              <div style={{ margin: '1rem 1.5rem 0', padding: '0.5rem 0.75rem', backgroundColor: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#b91c1c', fontSize: '0.8rem' }}>
-                {mfaModal.error}
-              </div>
-            )}
-
-            {mfaModal.step === 'STATUS' && (
-              <div className="admin-modal-body">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1rem' }}>
-                  <ShieldCheck size={28} color="#16a34a" />
-                  <div>
-                    <div style={{ fontWeight: 700, color: '#0f172a' }}>Two-Factor Authentication is Active</div>
-                    <div style={{ fontSize: '0.8rem', color: '#64748b' }}>Your account is protected with TOTP authenticator verification.</div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{ color: '#dc2626', width: '100%' }}
-                  onClick={() => setMfaModal(prev => ({ ...prev, step: 'DISABLE' }))}
-                >
-                  Disable Two-Factor Authentication
-                </button>
-              </div>
-            )}
-
-            {mfaModal.step === 'SETUP' && (
-              <div className="admin-modal-body">
-                <p style={{ fontSize: '0.85rem', color: '#475569', marginBottom: '1.25rem' }}>
-                  Two-factor authentication adds an extra layer of security. In addition to your password, you will provide a 6-digit code from Google Authenticator, Microsoft Authenticator, or Authy.
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ width: '100%' }}
-                  disabled={mfaModal.loading}
-                  onClick={handleStartMfaSetup}
-                >
-                  {mfaModal.loading ? 'Generating Secret...' : 'Setup Authenticator App'}
-                </button>
-              </div>
-            )}
-
-            {mfaModal.step === 'VERIFY' && (
-              <form onSubmit={handleVerifyMfa}>
-                <div className="admin-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                  <p style={{ fontSize: '0.825rem', color: '#475569' }}>
-                    1. Open <strong>Google Authenticator</strong> or <strong>Microsoft Authenticator</strong> on your phone.<br />
-                    2. Tap <strong>+</strong> &rarr; <strong>Enter a setup key</strong>.<br />
-                    3. Account Name: <code>Digital Equb ({user?.email})</code><br />
-                    4. Paste or enter this Base32 secret key:
-                  </p>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    <div style={{ flex: 1, backgroundColor: '#0f172a', color: '#38bdf8', padding: '0.75rem', borderRadius: '6px', fontFamily: 'monospace', fontSize: '0.95rem', textAlign: 'center', letterSpacing: '0.1em' }}>
-                      {mfaModal.secret}
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      style={{ fontSize: '0.75rem', padding: '0.65rem 0.85rem', whiteSpace: 'nowrap' }}
-                      onClick={() => {
-                        navigator.clipboard.writeText(mfaModal.secret);
-                        setCopiedSecret(true);
-                        setTimeout(() => setCopiedSecret(false), 2000);
-                      }}
-                    >
-                      {copiedSecret ? '✓ Copied' : 'Copy Key'}
-                    </button>
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>Enter 6-Digit TOTP Code from App *</label>
-                    <input
-                      type="text"
-                      maxLength="6"
-                      required
-                      placeholder="123456"
-                      className="form-input"
-                      style={{ fontSize: '1.2rem', textAlign: 'center', letterSpacing: '0.25em', fontWeight: 700 }}
-                      value={mfaModal.code}
-                      onChange={(e) => setMfaModal({ ...mfaModal, code: e.target.value.trim() })}
-                    />
-                  </div>
-                </div>
-                <div className="admin-modal-footer">
-                  <button type="button" className="btn btn-secondary" onClick={() => setMfaModal({ ...mfaModal, isOpen: false })}>Cancel</button>
-                  <button type="submit" className="btn btn-primary" disabled={mfaModal.loading || mfaModal.code.length !== 6}>
-                    {mfaModal.loading ? 'Activating...' : 'Verify & Activate'}
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {mfaModal.step === 'DISABLE' && (
-              <form onSubmit={handleDisableMfa}>
-                <div className="admin-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                  <p style={{ fontSize: '0.825rem', color: '#991b1b' }}>
-                    Warning: Disabling two-factor authentication lowers your account security. Confirm your password and current authenticator code to proceed.
-                  </p>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>Account Password *</label>
-                    <input
-                      type="password"
-                      required
-                      className="form-input"
-                      value={mfaModal.password}
-                      onChange={(e) => setMfaModal({ ...mfaModal, password: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>Current 6-Digit MFA Code *</label>
-                    <input
-                      type="text"
-                      maxLength="6"
-                      required
-                      className="form-input"
-                      value={mfaModal.code}
-                      onChange={(e) => setMfaModal({ ...mfaModal, code: e.target.value.trim() })}
-                    />
-                  </div>
-                </div>
-                <div className="admin-modal-footer">
-                  <button type="button" className="btn btn-secondary" onClick={() => setMfaModal({ ...mfaModal, isOpen: false })}>Cancel</button>
-                  <button type="submit" className="btn btn-primary" style={{ backgroundColor: '#dc2626' }} disabled={mfaModal.loading}>Disable 2FA</button>
-                </div>
-              </form>
-            )}
-
-          </div>
-        </div>
-      )}
-
       {/* Create SaaS Plan Modal */}
       {createPlanModal && (
         <div className="admin-modal-backdrop" onClick={() => setCreatePlanModal(false)}>
@@ -5634,6 +5810,291 @@ export function SuperAdminDashboard() {
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Create / Update Social Media Modal */}
+      {socialMediaModalOpen && (
+        <div className="admin-modal-backdrop" onClick={() => !socialMediaSaving && setSocialMediaModalOpen(false)}>
+          <div className="admin-modal-card" style={{ maxWidth: '520px', width: '95%' }} onClick={(e) => e.stopPropagation()}>
+            <div className="admin-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <Share2 size={18} color="#2563eb" />
+                <strong style={{ fontSize: '1rem', color: 'var(--admin-text-primary)' }}>
+                  {socialMediaEditing
+                    ? `Update ${socialMediaEditing.name}`
+                    : (socialMediaForm.platform === 'CUSTOM' ? 'Add Other Social Media' : 'Create Social Media Channel')}
+                </strong>
+              </div>
+              <button
+                type="button"
+                onClick={() => !socialMediaSaving && setSocialMediaModalOpen(false)}
+                style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleSaveSocialMedia}>
+              <div className="admin-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                {socialMediaError && (
+                  <div style={{ padding: '0.65rem 0.85rem', backgroundColor: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', color: '#b91c1c', fontSize: '0.8rem' }}>
+                    {socialMediaError}
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem' }}>Category / Platform *</label>
+                    <select
+                      className="admin-select"
+                      style={{ width: '100%' }}
+                      value={socialMediaForm.platform}
+                      onChange={(e) => handleSocialPlatformChange(e.target.value)}
+                    >
+                      {SOCIAL_PLATFORM_PRESETS.map((p) => (
+                        <option key={p.key} value={p.key}>{p.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem' }}>
+                      {socialMediaForm.platform === 'CUSTOM' ? 'Social Media Name *' : 'Display Name *'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      className="form-input"
+                      value={socialMediaForm.name}
+                      onChange={(e) => setSocialMediaForm({ ...socialMediaForm, name: e.target.value })}
+                      placeholder={socialMediaForm.platform === 'CUSTOM' ? 'e.g. Discord, Viber, Snapchat' : 'e.g. Telegram'}
+                    />
+                  </div>
+                </div>
+
+                {socialMediaForm.platform === 'CUSTOM' && (
+                  <>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.4rem' }}>
+                        Select Color *
+                      </label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <input
+                          type="color"
+                          value={socialMediaForm.brand_color || '#5865F2'}
+                          onChange={(e) => setSocialMediaForm({ ...socialMediaForm, brand_color: e.target.value })}
+                          title="Pick any custom color"
+                          style={{
+                            width: '40px',
+                            height: '34px',
+                            padding: '2px',
+                            borderRadius: '8px',
+                            border: '1px solid var(--admin-border)',
+                            background: 'transparent',
+                            cursor: 'pointer'
+                          }}
+                        />
+                        <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', flex: 1 }}>
+                          {CUSTOM_COLOR_SWATCHES.map((swatch) => {
+                            const selected = (socialMediaForm.brand_color || '').toLowerCase() === swatch.color.toLowerCase();
+                            return (
+                              <button
+                                key={swatch.color}
+                                type="button"
+                                title={swatch.label}
+                                onClick={() => setSocialMediaForm({ ...socialMediaForm, brand_color: swatch.color })}
+                                style={{
+                                  width: '24px',
+                                  height: '24px',
+                                  borderRadius: '9999px',
+                                  backgroundColor: swatch.color,
+                                  border: selected ? '2px solid #ffffff' : '1px solid rgba(148, 163, 184, 0.45)',
+                                  boxShadow: selected ? '0 0 0 2px #2563eb' : 'none',
+                                  cursor: 'pointer'
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                        <span style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: 'var(--admin-text-muted)' }}>
+                          {socialMediaForm.brand_color || '#5865F2'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                        <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Select Icon Symbol</label>
+                        <label style={{ fontSize: '0.74rem', color: '#2563eb', cursor: 'pointer', fontWeight: 600 }}>
+                          {socialMediaForm.icon_image ? 'Change Image' : 'Or Upload Icon Image'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            style={{ display: 'none' }}
+                            onChange={handleSocialCustomIconUpload}
+                          />
+                        </label>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, minmax(0, 1fr))', gap: '0.4rem' }}>
+                        {CUSTOM_ICON_OPTIONS.map((opt) => {
+                          const isSelected = !socialMediaForm.icon_image && (socialMediaForm.icon_key || 'chat') === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              title={opt.label}
+                              onClick={() => setSocialMediaForm({ ...socialMediaForm, icon_key: opt.key, icon_image: '' })}
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '0.2rem',
+                                padding: '0.4rem 0.25rem',
+                                borderRadius: '8px',
+                                border: isSelected ? '2px solid #2563eb' : '1px solid var(--admin-border)',
+                                backgroundColor: isSelected ? 'rgba(37, 99, 235, 0.1)' : 'var(--admin-bg-muted)',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              <SocialMediaIconBadge
+                                platform="CUSTOM"
+                                brandColor={socialMediaForm.brand_color || '#5865F2'}
+                                iconKey={opt.key}
+                                size={26}
+                              />
+                              <span style={{ fontSize: '0.62rem', color: 'var(--admin-text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
+                                {opt.label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {socialMediaForm.icon_image && (
+                        <div style={{ marginTop: '0.45rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.4rem 0.65rem', borderRadius: '8px', backgroundColor: 'var(--admin-bg-muted)', border: '1px solid var(--admin-border)' }}>
+                          <span style={{ fontSize: '0.76rem', color: '#16a34a', fontWeight: 600 }}>✓ Custom icon image selected</span>
+                          <button
+                            type="button"
+                            onClick={() => setSocialMediaForm({ ...socialMediaForm, icon_image: '' })}
+                            style={{ background: 'none', border: 'none', color: '#dc2626', fontSize: '0.74rem', cursor: 'pointer', fontWeight: 600 }}
+                          >
+                            Remove Image
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem' }}>
+                    {socialMediaForm.platform === 'CUSTOM' ? 'Social Media URL or Link *' : 'Social Media Username or URL *'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    className="form-input"
+                    value={socialMediaForm.username_or_url}
+                    onChange={(e) => setSocialMediaForm({ ...socialMediaForm, username_or_url: e.target.value })}
+                    placeholder={getSocialPlatformPreset(socialMediaForm.platform).placeholder}
+                  />
+                  {socialMediaForm.username_or_url.trim() && (
+                    previewSocialUrl(socialMediaForm.platform, socialMediaForm.username_or_url) ? (
+                      <div style={{ marginTop: '0.35rem', fontSize: '0.74rem', color: '#16a34a', wordBreak: 'break-all' }}>
+                        Users will open: <strong>{previewSocialUrl(socialMediaForm.platform, socialMediaForm.username_or_url)}</strong>
+                      </div>
+                    ) : (
+                      <div style={{ marginTop: '0.35rem', fontSize: '0.74rem', color: '#f59e0b' }}>
+                        Enter a full URL or domain link (e.g. https://discord.gg/equb or snapchat.com/add/equb).
+                      </div>
+                    )
+                  )}
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', alignItems: 'end' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem' }}>Icon Symbol &amp; Color</label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', padding: '0.35rem 0.65rem', borderRadius: '8px', backgroundColor: 'var(--admin-bg-muted)', border: '1px solid var(--admin-border)' }}>
+                      <SocialMediaIconBadge
+                        platform={socialMediaForm.platform}
+                        brandColor={socialMediaForm.brand_color}
+                        iconKey={socialMediaForm.icon_key}
+                        iconImage={socialMediaForm.icon_image}
+                        size={34}
+                        withBorder
+                      />
+                      <span style={{ fontSize: '0.78rem', color: 'var(--admin-text-secondary)', fontWeight: 600 }}>
+                        {socialMediaForm.name?.trim() || getSocialPlatformPreset(socialMediaForm.platform).name}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem' }}>Display Order</label>
+                    <input
+                      type="number"
+                      min="0"
+                      className="form-input"
+                      value={socialMediaForm.display_order}
+                      onChange={(e) => setSocialMediaForm({ ...socialMediaForm, display_order: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', cursor: 'pointer', padding: '0.5rem 0.65rem', borderRadius: '6px', backgroundColor: 'var(--admin-bg-muted)' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(socialMediaForm.is_active)}
+                    onChange={(e) => setSocialMediaForm({ ...socialMediaForm, is_active: e.target.checked })}
+                  />
+                  <span>Active &amp; visible to users on landing page</span>
+                </label>
+              </div>
+              <div className="admin-modal-footer">
+                <button type="button" className="btn btn-secondary" onClick={() => setSocialMediaModalOpen(false)} disabled={socialMediaSaving}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={socialMediaSaving}>
+                  {socialMediaSaving ? 'Saving...' : (socialMediaEditing ? 'Update Channel' : 'Create Channel')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Social Media Confirmation Modal */}
+      {socialMediaDeleteTarget && (
+        <div className="admin-modal-backdrop" onClick={() => !socialMediaDeleting && setSocialMediaDeleteTarget(null)}>
+          <div className="admin-modal-card" style={{ maxWidth: '420px', width: '95%' }} onClick={(e) => e.stopPropagation()}>
+            <div className="admin-modal-header">
+              <strong style={{ fontSize: '1rem', color: '#dc2626' }}>Delete Social Media Channel</strong>
+              <button
+                type="button"
+                onClick={() => !socialMediaDeleting && setSocialMediaDeleteTarget(null)}
+                style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="admin-modal-body">
+              <p style={{ fontSize: '0.875rem', color: 'var(--admin-text-secondary)', margin: 0 }}>
+                Are you sure you want to delete <strong>{socialMediaDeleteTarget.name}</strong> ({socialMediaDeleteTarget.username_or_url})? It will immediately be removed from the public landing page.
+              </p>
+            </div>
+            <div className="admin-modal-footer">
+              <button type="button" className="btn btn-secondary" onClick={() => setSocialMediaDeleteTarget(null)} disabled={socialMediaDeleting}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ backgroundColor: '#dc2626', borderColor: '#dc2626' }}
+                onClick={handleConfirmDeleteSocialMedia}
+                disabled={socialMediaDeleting}
+              >
+                {socialMediaDeleting ? 'Deleting...' : 'Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}

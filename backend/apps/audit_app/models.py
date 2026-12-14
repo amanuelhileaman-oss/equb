@@ -461,4 +461,115 @@ class GroupSuspensionRecord(models.Model):
         return f"Suspension for group {self.group.name} ({'ACTIVE' if self.is_active else 'RESTORED'})"
 
 
+SOCIAL_PLATFORM_DEFAULTS = {
+    'FACEBOOK': {'name': 'Facebook', 'short_code': 'f', 'base_url': 'https://facebook.com/'},
+    'INSTAGRAM': {'name': 'Instagram', 'short_code': 'ig', 'base_url': 'https://instagram.com/'},
+    'WHATSAPP': {'name': 'WhatsApp', 'short_code': 'wa', 'base_url': 'https://wa.me/'},
+    'X': {'name': 'X', 'short_code': 'X', 'base_url': 'https://x.com/'},
+    'TIKTOK': {'name': 'TikTok', 'short_code': 'tt', 'base_url': 'https://www.tiktok.com/@'},
+    'TELEGRAM': {'name': 'Telegram', 'short_code': 'tg', 'base_url': 'https://t.me/'},
+    'YOUTUBE': {'name': 'YouTube', 'short_code': 'yt', 'base_url': 'https://www.youtube.com/@'},
+    'LINKEDIN': {'name': 'LinkedIn', 'short_code': 'in', 'base_url': 'https://www.linkedin.com/in/'},
+    'CUSTOM': {'name': 'Social Media', 'short_code': 'sm', 'base_url': 'https://'},
+}
+
+
+def resolve_social_media_url(platform: str, username_or_url: str) -> str:
+    """Normalize a social media username, phone handle, or full URL into a safe clickable HTTPS URL."""
+    raw = (username_or_url or '').strip()
+    if not raw:
+        return ''
+
+    lower = raw.lower()
+    if lower.startswith(('javascript:', 'data:', 'vbscript:')):
+        raise ValueError("Unsupported URL scheme.")
+
+    if lower.startswith(('http://', 'https://', 'mailto:', 'tel:')):
+        return raw
+
+    # Handle domain-style inputs provided without a scheme (e.g., t.me/equb, www.facebook.com/equb)
+    if '/' in raw and '.' in raw.split('/', 1)[0]:
+        return f"https://{raw}"
+    if '.' in raw and ' ' not in raw and not raw.startswith('@') and platform == 'CUSTOM':
+        return f"https://{raw}"
+
+    handle = raw.lstrip('@').strip()
+    platform_key = (platform or 'CUSTOM').upper()
+
+    if platform_key == 'CUSTOM':
+        raise ValueError("For custom social media platforms, please enter a full URL or domain link (e.g. https://discord.gg/equb or snapchat.com/add/equb).")
+
+    if platform_key == 'WHATSAPP':
+        digits = ''.join(ch for ch in handle if ch.isdigit())
+        target = digits if digits else handle
+        return f"https://wa.me/{target}"
+
+    if platform_key == 'TIKTOK':
+        return f"https://www.tiktok.com/@{handle}"
+
+    if platform_key == 'YOUTUBE':
+        return f"https://www.youtube.com/@{handle}"
+
+    preset = SOCIAL_PLATFORM_DEFAULTS.get(platform_key, SOCIAL_PLATFORM_DEFAULTS['CUSTOM'])
+    return f"{preset['base_url']}{handle}"
+
+
+class SocialMediaLink(models.Model):
+    class Platform(models.TextChoices):
+        FACEBOOK = 'FACEBOOK', 'Facebook'
+        INSTAGRAM = 'INSTAGRAM', 'Instagram'
+        WHATSAPP = 'WHATSAPP', 'WhatsApp'
+        X = 'X', 'X (Twitter)'
+        TIKTOK = 'TIKTOK', 'TikTok'
+        TELEGRAM = 'TELEGRAM', 'Telegram'
+        YOUTUBE = 'YOUTUBE', 'YouTube'
+        LINKEDIN = 'LINKEDIN', 'LinkedIn'
+        CUSTOM = 'CUSTOM', 'Custom'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    platform = models.CharField(max_length=30, choices=Platform.choices, default=Platform.TELEGRAM, db_index=True)
+    name = models.CharField(max_length=100)
+    short_code = models.CharField(max_length=10, blank=True)
+    brand_color = models.CharField(max_length=32, blank=True, default='')
+    icon_key = models.CharField(max_length=40, blank=True, default='')
+    icon_image = models.TextField(blank=True, default='')
+    username_or_url = models.CharField(max_length=500)
+    resolved_url = models.CharField(max_length=500)
+    is_active = models.BooleanField(default=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='social_media_links_created'
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='social_media_links_updated'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'social_media_links'
+        ordering = ['display_order', 'created_at']
+
+    def save(self, *args, **kwargs):
+        preset = SOCIAL_PLATFORM_DEFAULTS.get(self.platform, SOCIAL_PLATFORM_DEFAULTS['CUSTOM'])
+        if not self.name:
+            self.name = preset['name']
+        if not self.short_code:
+            self.short_code = preset['short_code']
+        self.resolved_url = resolve_social_media_url(self.platform, self.username_or_url)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.username_or_url})"
+
+
+
 

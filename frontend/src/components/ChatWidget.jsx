@@ -5,6 +5,7 @@ import {
   Pin, PinOff, CheckCircle2
 } from 'lucide-react';
 import { api } from '../services/api';
+import { SocialMediaIconBadge } from './SocialMediaIcon';
 import './ChatWidget.css';
 
 export function ChatWidget({ currentUser }) {
@@ -39,6 +40,7 @@ export function ChatWidget({ currentUser }) {
   const [isSelectMode, setIsSelectMode] = useState(false);
   const [selectedMsgIds, setSelectedMsgIds] = useState([]);
   const [highlightedMsgId, setHighlightedMsgId] = useState(null);
+  const [socialLinks, setSocialLinks] = useState([]);
 
   const chatWindowRef = useRef(null);
   const messagesContainerRef = useRef(null);
@@ -135,6 +137,16 @@ export function ChatWidget({ currentUser }) {
     }, isOpen ? 4000 : 25000);
     return () => clearInterval(interval);
   }, [isOpen, loadContacts]);
+
+  // Load Super Admin social channels when chat opens
+  useEffect(() => {
+    if (!isOpen) return;
+    api.getPublicSocialMedia()
+      .then((data) => {
+        if (Array.isArray(data)) setSocialLinks(data);
+      })
+      .catch(() => {});
+  }, [isOpen]);
 
   // Load and silently poll messages in the active conversation (live seen receipts, edits, deletes)
   useEffect(() => {
@@ -602,6 +614,52 @@ export function ChatWidget({ currentUser }) {
               <span className="equb-chat-partner-role-tag">
                 {activeRecipient.role_label || activeRecipient.role}
               </span>
+            </div>
+          )}
+
+          {/* Super Admin Direct Social Media Links */}
+          {contactsData.current_user_role !== 'SUPER_ADMIN' && socialLinks.length > 0 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                padding: '0.4rem 0.75rem',
+                background: 'rgba(16, 185, 129, 0.08)',
+                borderBottom: '1px solid rgba(16, 185, 129, 0.18)',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span style={{ fontSize: '0.7rem', fontWeight: 600, color: '#059669' }}>
+                Message Super Admin:
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                {socialLinks.map((item) => (
+                  <a
+                    key={item.id}
+                    href={item.resolved_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={`Chat with Super Admin on ${item.name}`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      borderRadius: '9999px',
+                      textDecoration: 'none'
+                    }}
+                  >
+                    <SocialMediaIconBadge
+                      platform={item.platform}
+                      brandColor={item.brand_color}
+                      iconKey={item.icon_key}
+                      iconImage={item.icon_image}
+                      size={24}
+                    />
+                  </a>
+                ))}
+              </div>
             </div>
           )}
 

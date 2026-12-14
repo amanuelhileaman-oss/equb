@@ -140,6 +140,11 @@ export const api = {
   updatePlatformSetting: (key, value) => request('/api/v1/admin/settings/', { method: 'PATCH', body: { key, value } }),
   updateAllPlatformSettings: (settings) => request('/api/v1/admin/settings/', { method: 'PATCH', body: { settings } }),
   getAdminSystemHealth: () => request('/api/v1/admin/system-health/'),
+  getAdminSocialMedia: () => request('/api/v1/admin/social-media/'),
+  createAdminSocialMedia: (data) => request('/api/v1/admin/social-media/', { method: 'POST', body: data }),
+  updateAdminSocialMedia: (id, data) => request(`/api/v1/admin/social-media/${id}/`, { method: 'PATCH', body: data }),
+  deleteAdminSocialMedia: (id) => request(`/api/v1/admin/social-media/${id}/`, { method: 'DELETE' }),
+  getPublicSocialMedia: () => request('/api/v1/public/social-media/'),
 
   // Organizer Dedicated API Suite
   getOrganizerDashboard: () => request('/api/v1/organizer/dashboard/'),

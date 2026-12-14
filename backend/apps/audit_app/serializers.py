@@ -2,7 +2,7 @@ from rest_framework import serializers
 from .models import (
     AuditLog, PlatformSetting, VerificationRecord,
     PaymentProviderConfiguration, Announcement, SecurityEvent, SupportTicket,
-    SecurityIncident
+    SecurityIncident, SocialMediaLink, SOCIAL_PLATFORM_DEFAULTS, resolve_social_media_url
 )
 
 class AuditLogSerializer(serializers.ModelSerializer):
@@ -119,5 +119,87 @@ class SecurityIncidentSerializer(serializers.ModelSerializer):
             'resolution_notes', 'resolved_by', 'resolved_by_name', 'resolved_at',
             'group_notified', 'group_notification_sent_at', 'group_notification_message'
         ]
+
+
+class PublicSocialMediaLinkSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SocialMediaLink
+        fields = [
+            'id', 'platform', 'name', 'short_code',
+            'brand_color', 'icon_key', 'icon_image',
+            'resolved_url', 'display_order'
+        ]
+
+
+class SocialMediaLinkSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(source='created_by.full_name', read_only=True)
+    updated_by_name = serializers.CharField(source='updated_by.full_name', read_only=True)
+
+    class Meta:
+        model = SocialMediaLink
+        fields = [
+            'id', 'platform', 'name', 'short_code',
+            'brand_color', 'icon_key', 'icon_image',
+            'username_or_url', 'resolved_url', 'is_active', 'display_order',
+            'created_by', 'created_by_name', 'updated_by', 'updated_by_name',
+            'created_at', 'updated_at'
+        ]
+        read_only_fields = ['id', 'resolved_url', 'created_by', 'updated_by', 'created_at', 'updated_at']
+        extra_kwargs = {
+            'name': {'required': False, 'allow_blank': True},
+            'short_code': {'required': False, 'allow_blank': True},
+            'brand_color': {'required': False, 'allow_blank': True},
+            'icon_key': {'required': False, 'allow_blank': True},
+            'icon_image': {'required': False, 'allow_blank': True},
+        }
+
+    def validate_brand_color(self, value):
+        import re
+        color = (value or '').strip()
+        if not color:
+            return ''
+        if not re.match(r'^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$', color):
+            raise serializers.ValidationError('Brand color must be a valid hex color such as #26A5E4.')
+        return color
+
+    def validate_icon_image(self, value):
+        img = (value or '').strip()
+        if not img:
+            return ''
+        lower = img.lower()
+        if lower.startswith('data:image/svg'):
+            raise serializers.ValidationError('SVG data URLs are not allowed for icon images. Use PNG, JPG, WebP, or a built-in symbol.')
+        if not (lower.startswith('https://') or lower.startswith('http://') or lower.startswith('data:image/')):
+            raise serializers.ValidationError('Icon image must be a valid image URL or uploaded image.')
+        return img
+
+    def validate(self, attrs):
+        platform = attrs.get('platform', getattr(self.instance, 'platform', SocialMediaLink.Platform.TELEGRAM))
+        username_or_url = attrs.get('username_or_url', getattr(self.instance, 'username_or_url', ''))
+        if not username_or_url or not str(username_or_url).strip():
+            raise serializers.ValidationError({'username_or_url': 'A social media username or URL is required.'})
+
+        if platform == SocialMediaLink.Platform.CUSTOM:
+            name_val = attrs.get('name', getattr(self.instance, 'name', ''))
+            if not name_val or not str(name_val).strip():
+                raise serializers.ValidationError({'name': 'Social media name is required for Other platforms.'})
+
+        try:
+            resolved = resolve_social_media_url(platform, username_or_url)
+        except ValueError as exc:
+            raise serializers.ValidationError({'username_or_url': str(exc)})
+
+        if not resolved:
+            raise serializers.ValidationError({'username_or_url': 'A valid social media username or URL is required.'})
+
+        preset = SOCIAL_PLATFORM_DEFAULTS.get(platform, SOCIAL_PLATFORM_DEFAULTS['CUSTOM'])
+        if not attrs.get('name') and not (self.instance and self.instance.name):
+            attrs['name'] = preset['name']
+        if not attrs.get('short_code') and not (self.instance and self.instance.short_code):
+            attrs['short_code'] = preset['short_code']
+
+        attrs['username_or_url'] = str(username_or_url).strip()
+        attrs['resolved_url'] = resolved
+        return attrs
 
 

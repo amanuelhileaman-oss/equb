@@ -14,12 +14,13 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from .models import (
     AuditLog, PlatformSetting, VerificationRecord,
     PaymentProviderConfiguration, Announcement, SecurityEvent,
-    SecurityIncident, OrganizerSuspensionRecord, GroupSuspensionRecord
+    SecurityIncident, OrganizerSuspensionRecord, GroupSuspensionRecord, SocialMediaLink
 )
 from .serializers import (
     AuditLogSerializer, PlatformSettingSerializer,
     VerificationRecordSerializer, PaymentProviderConfigurationSerializer,
-    AnnouncementSerializer, SecurityEventSerializer, SecurityIncidentSerializer
+    AnnouncementSerializer, SecurityEventSerializer, SecurityIncidentSerializer,
+    SocialMediaLinkSerializer, PublicSocialMediaLinkSerializer
 )
 from .services import log_audit_event
 from apps.common.permissions import IsPlatformSuperAdmin
@@ -2290,3 +2291,97 @@ class AdminSystemHealthView(views.APIView):
                 "integrity_verified": True
             }
         })
+
+
+# ============================================================================
+# 15. SOCIAL MEDIA CHANNELS (SUPER ADMIN CRUD + PUBLIC LANDING DISPLAY)
+# ============================================================================
+class PublicSocialMediaListView(views.APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        links = SocialMediaLink.objects.filter(is_active=True).order_by('display_order', 'created_at')
+        serializer = PublicSocialMediaLinkSerializer(links, many=True)
+        return Response(serializer.data)
+
+
+class AdminSocialMediaListCreateView(views.APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlatformSuperAdmin]
+
+    def get(self, request):
+        links = SocialMediaLink.objects.all().order_by('display_order', 'created_at')
+        return Response(SocialMediaLinkSerializer(links, many=True).data)
+
+    def post(self, request):
+        serializer = SocialMediaLinkSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        link = serializer.save(created_by=request.user, updated_by=request.user)
+
+        log_audit_event(
+            action="SOCIAL_MEDIA_CREATED",
+            actor=request.user,
+            target_model="SocialMediaLink",
+            target_id=str(link.id),
+            details={
+                "platform": link.platform,
+                "name": link.name,
+                "username_or_url": link.username_or_url,
+                "resolved_url": link.resolved_url,
+                "is_active": link.is_active,
+            },
+            request=request,
+        )
+        return Response(SocialMediaLinkSerializer(link).data, status=status.HTTP_201_CREATED)
+
+
+class AdminSocialMediaDetailView(views.APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlatformSuperAdmin]
+
+    def _get_object(self, link_id):
+        try:
+            return SocialMediaLink.objects.get(id=link_id)
+        except (SocialMediaLink.DoesNotExist, ValueError):
+            raise ValidationError("Social media link not found.")
+
+    def patch(self, request, link_id):
+        link = self._get_object(link_id)
+        serializer = SocialMediaLinkSerializer(link, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save(updated_by=request.user)
+
+        log_audit_event(
+            action="SOCIAL_MEDIA_UPDATED",
+            actor=request.user,
+            target_model="SocialMediaLink",
+            target_id=str(updated.id),
+            details={
+                "platform": updated.platform,
+                "name": updated.name,
+                "username_or_url": updated.username_or_url,
+                "resolved_url": updated.resolved_url,
+                "is_active": updated.is_active,
+            },
+            request=request,
+        )
+        return Response(SocialMediaLinkSerializer(updated).data)
+
+    def delete(self, request, link_id):
+        link = self._get_object(link_id)
+        deleted_info = {
+            "id": str(link.id),
+            "platform": link.platform,
+            "name": link.name,
+            "username_or_url": link.username_or_url,
+        }
+        link.delete()
+
+        log_audit_event(
+            action="SOCIAL_MEDIA_DELETED",
+            actor=request.user,
+            target_model="SocialMediaLink",
+            target_id=deleted_info["id"],
+            details=deleted_info,
+            request=request,
+        )
+        return Response({"message": "Social media channel deleted successfully.", **deleted_info})
+
