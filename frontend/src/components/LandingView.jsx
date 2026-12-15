@@ -21,18 +21,6 @@ function DigitalEqubLogoMark() {
   );
 }
 
-function FooterQrGraphic() {
-  return (
-    <svg width="58" height="58" viewBox="0 0 29 29" fill="#0f172a" aria-hidden="true">
-      <rect width="29" height="29" fill="#ffffff" />
-      <path d="M1 1h7v7H1zM2 2v5h5V2zM3 3h3v3H3z" />
-      <path d="M21 1h7v7h-7zM22 2v5h5V2zM23 3h3v3h-3z" />
-      <path d="M1 21h7v7H1zM2 22v5h5v-5zM3 23h3v3H3z" />
-      <path d="M10 2h2v2h-2zM14 1h2v3h-2zM17 3h2v2h-2zM10 6h3v2h-3zM15 6h4v2h-4zM2 10h2v3H2zM6 10h2v2H6zM10 10h4v3h-4zM16 10h2v4h-2zM20 10h3v2h-3zM25 10h3v3h-3zM1 15h3v2H1zM6 14h3v3H6zM12 15h3v2h-3zM17 16h4v2h-4zM23 14h2v3h-2zM26 15h2v2h-2zM10 19h2v3h-2zM14 19h3v2h-3zM19 20h2v2h-2zM23 19h5v2h-5zM10 24h3v4h-3zM15 23h2v3h-2zM19 24h3v4h-3zM24 23h4v5h-4z" />
-    </svg>
-  );
-}
-
 export function LandingView({ onGetStarted }) {
   const [isExiting, setIsExiting] = useState(false);
   const [socialLinks, setSocialLinks] = useState([]);
@@ -171,28 +159,6 @@ export function LandingView({ onGetStarted }) {
               />
             </a>
           ))}
-        </div>
-
-        <div className="equb-footer-right">
-          <div className="equb-qr-box">
-            <FooterQrGraphic />
-          </div>
-          <div className="equb-store-stack">
-            <div className="equb-store-pill">
-              <span style={{ fontSize: '0.95rem', lineHeight: 1 }}>&#9654;</span>
-              <div>
-                <span className="equb-store-sub">GET IT ON</span>
-                <span className="equb-store-title">Google Play</span>
-              </div>
-            </div>
-            <div className="equb-store-pill">
-              <span style={{ fontSize: '1rem', lineHeight: 1 }}>&#63743;</span>
-              <div>
-                <span className="equb-store-sub">Download on the</span>
-                <span className="equb-store-title">App Store</span>
-              </div>
-            </div>
-          </div>
         </div>
       </footer>
     </div>
