@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from django.db import connection, transaction
-from django.db.models import Sum, Count, Q
+from django.db.models import Sum, Count, Q, Exists, OuterRef
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import views, permissions, status
@@ -225,7 +225,12 @@ class AdminOrganizersListView(views.APIView):
         organizer_ids = EqubGroup.objects.values_list('organizer_id', flat=True).distinct()
         profile_user_ids = OrganizerProfile.objects.values_list('user_id', flat=True).distinct()
         all_ids = set(list(organizer_ids) + list(profile_user_ids))
-        qs = User.objects.filter(id__in=all_ids).select_related('organizer_profile').order_by('-created_at')
+        qs = (
+            User.objects.filter(id__in=all_ids)
+            .select_related('organizer_profile', 'organizer_profile__assigned_plan')
+            .annotate(groups_count=Count('organized_groups', distinct=True))
+            .order_by('-created_at')
+        )
 
         search = request.query_params.get('search', '').strip()
         if search:
@@ -245,10 +250,17 @@ class AdminOrganizersListView(views.APIView):
         if verif_param:
             qs = qs.filter(organizer_profile__verification_status=verif_param.upper())
 
+        org_list = list(qs)
+        org_user_ids = [org.id for org in org_list]
+        subs_by_org = {}
+        for sub in OrganizerSubscription.objects.filter(organizer_id__in=org_user_ids).select_related('plan'):
+            if sub.organizer_id not in subs_by_org:
+                subs_by_org[sub.organizer_id] = sub
+
         results = []
-        for org in qs:
-            group_count = EqubGroup.objects.filter(organizer=org).count()
-            sub = OrganizerSubscription.objects.filter(organizer=org).select_related('plan').first()
+        for org in org_list:
+            group_count = org.groups_count
+            sub = subs_by_org.get(org.id)
             prof = getattr(org, 'organizer_profile', None)
 
             verif_status = prof.verification_status if prof else "PENDING_VERIFICATION"
@@ -673,7 +685,18 @@ class AdminGroupsListView(views.APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlatformSuperAdmin]
 
     def get(self, request):
-        qs = EqubGroup.objects.all().select_related('organizer').order_by('-created_at')
+        qs = (
+            EqubGroup.objects.all()
+            .select_related('organizer')
+            .annotate(
+                members_count_annotated=Count(
+                    'memberships',
+                    filter=Q(memberships__status=GroupMembership.MembershipStatus.ACTIVE),
+                    distinct=True
+                )
+            )
+            .order_by('-created_at')
+        )
         
         search = request.query_params.get('search', '').strip()
         if search:
@@ -693,7 +716,7 @@ class AdminGroupsListView(views.APIView):
 
         data = []
         for g in qs:
-            mem_count = GroupMembership.objects.filter(group=g, status=GroupMembership.MembershipStatus.ACTIVE).count()
+            mem_count = g.members_count_annotated
             data.append({
                 "id": str(g.id),
                 "name": g.name,
@@ -1309,7 +1332,21 @@ class AdminUsersListView(views.APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlatformSuperAdmin]
 
     def get(self, request):
-        qs = User.objects.all().order_by('-created_at')
+        qs = (
+            User.objects.all()
+            .select_related('organizer_profile', 'organizer_profile__assigned_plan')
+            .annotate(
+                _prefetched_is_organizer=(
+                    Exists(OrganizerProfile.objects.filter(user_id=OuterRef('pk'))) |
+                    Exists(EqubGroup.objects.filter(organizer_id=OuterRef('pk'))) |
+                    Exists(GroupMembership.objects.filter(user_id=OuterRef('pk'), role_assignments__role__code='GROUP_ORGANIZER'))
+                ),
+                _prefetched_is_treasurer=Exists(
+                    GroupMembership.objects.filter(user_id=OuterRef('pk'), role_assignments__role__code='GROUP_TREASURER')
+                ),
+            )
+            .order_by('-created_at')
+        )
 
         search = request.query_params.get('search', '').strip()
         if search:

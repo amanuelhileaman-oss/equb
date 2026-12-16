@@ -31,10 +31,10 @@ ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', 'localhost,1
 # Custom User Model
 AUTH_USER_MODEL = 'accounts.User'
 
-# Strong password hashing: Argon2id prioritized
+# Primary PBKDF2 for low-memory containers; Argon2id retained for verifying existing hashes
 PASSWORD_HASHERS = [
-    'django.contrib.auth.hashers.Argon2PasswordHasher',
     'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.Argon2PasswordHasher',
     'django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher',
     'django.contrib.auth.hashers.BCryptSHA256PasswordHasher',
 ]
@@ -106,6 +106,8 @@ WSGI_APPLICATION = 'equb_core.wsgi.application'
 USE_LOCAL_DB = os.environ.get('USE_LOCAL_DB', 'False').lower() in ('true', '1', 't')
 DATABASE_URL = os.environ.get('DATABASE_URL') if not USE_LOCAL_DB else None
 
+_DB_CONN_MAX_AGE = int(os.environ.get('DB_CONN_MAX_AGE', '60'))
+
 if DATABASE_URL:
     import urllib.parse
     _parsed = urllib.parse.urlparse(DATABASE_URL)
@@ -118,6 +120,8 @@ if DATABASE_URL:
             'PASSWORD': _parsed.password or '',
             'HOST': _parsed.hostname or 'localhost',
             'PORT': str(_parsed.port or 5432),
+            'CONN_MAX_AGE': _DB_CONN_MAX_AGE,
+            'CONN_HEALTH_CHECKS': True,
             'OPTIONS': {
                 'sslmode': 'require'
             } if ('sslmode=require' in DATABASE_URL or _parsed.hostname not in ('localhost', '127.0.0.1')) else {},
@@ -140,6 +144,8 @@ else:
             'PASSWORD': os.environ.get('DB_PASSWORD', ''),
             'HOST': _db_host,
             'PORT': os.environ.get('DB_PORT', '5433'),
+            'CONN_MAX_AGE': _DB_CONN_MAX_AGE,
+            'CONN_HEALTH_CHECKS': True,
             'OPTIONS': _db_options,
         }
     }

@@ -25,27 +25,51 @@ class UserSerializer(serializers.ModelSerializer):
             'primary_role', 'organizer_profile_summary'
         ]
 
+    def _role_cache(self):
+        if not hasattr(self, '_cached_roles'):
+            self._cached_roles = {}
+        return self._cached_roles
+
     def get_is_organizer(self, obj):
         if getattr(obj, 'is_platform_admin', False):
             return False
-        if hasattr(obj, 'organizer_profile'):
-            return True
-        from apps.groups.models import EqubGroup, GroupMembership
-        if EqubGroup.objects.filter(organizer=obj).exists():
-            return True
-        return GroupMembership.objects.filter(
-            user=obj,
-            role_assignments__role__code='GROUP_ORGANIZER'
-        ).exists()
+        cache = self._role_cache()
+        key = ('org', obj.pk)
+        if key in cache:
+            return cache[key]
+        if hasattr(obj, '_prefetched_is_organizer'):
+            val = bool(obj._prefetched_is_organizer)
+        elif hasattr(obj, 'organizer_profile'):
+            val = True
+        else:
+            from apps.groups.models import EqubGroup, GroupMembership
+            val = (
+                EqubGroup.objects.filter(organizer=obj).exists() or
+                GroupMembership.objects.filter(
+                    user=obj,
+                    role_assignments__role__code='GROUP_ORGANIZER'
+                ).exists()
+            )
+        cache[key] = val
+        return val
 
     def get_is_treasurer(self, obj):
         if getattr(obj, 'is_platform_admin', False):
             return False
-        from apps.groups.models import GroupMembership
-        return GroupMembership.objects.filter(
-            user=obj,
-            role_assignments__role__code='GROUP_TREASURER'
-        ).exists()
+        cache = self._role_cache()
+        key = ('tre', obj.pk)
+        if key in cache:
+            return cache[key]
+        if hasattr(obj, '_prefetched_is_treasurer'):
+            val = bool(obj._prefetched_is_treasurer)
+        else:
+            from apps.groups.models import GroupMembership
+            val = GroupMembership.objects.filter(
+                user=obj,
+                role_assignments__role__code='GROUP_TREASURER'
+            ).exists()
+        cache[key] = val
+        return val
 
     def get_has_organizer_profile(self, obj):
         return hasattr(obj, 'organizer_profile')
